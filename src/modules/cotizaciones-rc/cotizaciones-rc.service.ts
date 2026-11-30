@@ -18,6 +18,10 @@ import logger from '../../utils/logger';
 import { AppError } from '../../utils/app-error';
 import { startCheckoutLink } from '../flow/flow.service';
 import * as repo from './cotizaciones-rc.repo';
+import {
+  estamparSelloPoliza,
+  nombreAnexosPoliza,
+} from './cotizaciones-rc.sello';
 import * as nest from './cotizaciones-rc.nest';
 import {
   COBRO_CANAL,
@@ -675,6 +679,23 @@ export async function enviarCorreoPoliza(codigo: string): Promise<void> {
       logger.warn(
         `[cotizaciones-rc] ${codigo}: no se leyeron los anexos: ${e instanceof Error ? e.message : String(e)}`,
       );
+    }
+    // El condicionado es genérico: se identifica con la(s) póliza(s) y el asegurado (nombre de archivo y cada página).
+    // Si el estampado falla, sale el PDF original con el nombre nuevo: el correo no se rompe.
+    if (anexos) {
+      const numerosPol = polizas.map((p) => p.cnpoliza);
+      const nombreNuevo = nombreAnexosPoliza(numerosPol, fila.tomadorNombre);
+      try {
+        const pdfSellado = Buffer.from(
+          await estamparSelloPoliza(anexos.pdf, numerosPol, fila.tomadorNombre),
+        );
+        anexos = { nombre: nombreNuevo, pdf: pdfSellado };
+      } catch (e) {
+        logger.warn(
+          `[cotizaciones-rc] ${codigo}: anexos sin sello de póliza: ${e instanceof Error ? e.message : String(e)}`,
+        );
+        anexos = { nombre: nombreNuevo, pdf: anexos.pdf };
+      }
     }
     // Recibo solo si quedó cobrado: collection/activate devuelve el enlace del ingreso de caja.
     const urlRecibo = (p: PolizaCotizacion): string =>
