@@ -984,7 +984,7 @@ export interface ResumenHistorico {
   filas: FilaHistorico[];
 }
 
-function cifrasVacias(): CifrasHistorico {
+export function cifrasVacias(): CifrasHistorico {
   return {
     total: 0,
     pasoOcr: 0,
@@ -995,7 +995,7 @@ function cifrasVacias(): CifrasHistorico {
   };
 }
 
-function acumular(c: CifrasHistorico, resultado: string, n: number) {
+export function acumular(c: CifrasHistorico, resultado: string, n: number) {
   c.total += n;
   if (resultado === 'paso_ocr') c.pasoOcr += n;
   else if (resultado === 'no_paso_ocr') c.noPasoOcr += n;
@@ -1003,7 +1003,7 @@ function acumular(c: CifrasHistorico, resultado: string, n: number) {
   else c.pendientes += n;
 }
 
-function conPct<T extends CifrasHistorico>(c: T): T {
+export function conPct<T extends CifrasHistorico>(c: T): T {
   const base = c.pasoOcr + c.noPasoOcr;
   return { ...c, pctPasoOcr: base > 0 ? c.pasoOcr / base : null };
 }
