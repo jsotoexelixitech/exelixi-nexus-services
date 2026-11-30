@@ -49,6 +49,8 @@ import {
   adjuntosQueCaben,
   alternativaDe,
   anexosDeCheckout,
+  representanteDeBody,
+  representanteParaEmitir,
   aRespuesta,
   armarCobro,
   armarCorreoPoliza,
@@ -123,6 +125,8 @@ const fila = (x: Partial<FilaCotizacion> = {}): FilaCotizacion => ({
   poliza: null,
   error: null,
   correoPoliza: null,
+  // Tomador J: el representante legal ya viene guardado (se exige al mandar a pagar o emitir).
+  representante: { nombre: 'María Gómez', cedula: 'V-12345678' },
   expiraEn: new Date(Date.now() + 86_400_000),
   createdAt: new Date(),
   updatedAt: null,
@@ -1505,19 +1509,31 @@ describe('cotizaciones-rc · SSO de Sys2000 (intermediario que cotiza)', () => {
 
   it('sanea el creador: solo modo intermediario con usuario o productor; lo demás es cotización web', () => {
     expect(creadorDe(CREADOR)).toEqual(CREADOR);
-    expect(creadorDe({ ...CREADOR, cproductor: '1051', extra: 'x' })).toEqual(CREADOR);
-    expect(creadorDe({ ...CREADOR, cproductor: 'abc', cusuario: null })).toBeNull();
+    expect(creadorDe({ ...CREADOR, cproductor: '1051', extra: 'x' })).toEqual(
+      CREADOR,
+    );
+    expect(
+      creadorDe({ ...CREADOR, cproductor: 'abc', cusuario: null }),
+    ).toBeNull();
     expect(creadorDe({ cproductor: 1051 })).toBeNull();
     expect(creadorDe(null)).toBeNull();
     expect(
-      validarCotizacionNueva({ producto: 'rcg', datos, creador: CREADOR }).creador,
+      validarCotizacionNueva({ producto: 'rcg', datos, creador: CREADOR })
+        .creador,
     ).toEqual(CREADOR);
-    expect(validarCotizacionNueva({ producto: 'rcg', datos }).creador).toBeNull();
+    expect(
+      validarCotizacionNueva({ producto: 'rcg', datos }).creador,
+    ).toBeNull();
   });
 
   it('emite con el productor y el usuario del creador; la cotización web no toca el body', () => {
-    expect(actorDeEmision(CREADOR)).toEqual({ productor: 1051, cusuario: 20364172 });
-    expect(actorDeEmision({ ...CREADOR, cusuario: 'U7', cproductor: null })).toEqual({
+    expect(actorDeEmision(CREADOR)).toEqual({
+      productor: 1051,
+      cusuario: 20364172,
+    });
+    expect(
+      actorDeEmision({ ...CREADOR, cusuario: 'U7', cproductor: null }),
+    ).toEqual({
       cusuario: 'U7',
     });
     expect(actorDeEmision(null)).toEqual({});
@@ -1529,11 +1545,19 @@ describe('cotizaciones-rc · SSO de Sys2000 (intermediario que cotiza)', () => {
       nombre: 'ANA PÉREZ',
       cproductor: 1051,
     });
-    expect(emitidaPorDe(null)).toEqual({ modo: 'web', nombre: null, cproductor: null });
+    expect(emitidaPorDe(null)).toEqual({
+      modo: 'web',
+      nombre: null,
+      cproductor: null,
+    });
     const r = aRespuesta(fila({ creador: CREADOR }));
     expect(r.emitidaPor).toEqual(emitidaPorDe(CREADOR));
     expect(JSON.stringify(r.emitidaPor)).not.toMatch(/aperez|ana@|20364172/);
-    expect(aRespuesta(fila()).emitidaPor).toEqual({ modo: 'web', nombre: null, cproductor: null });
+    expect(aRespuesta(fila()).emitidaPor).toEqual({
+      modo: 'web',
+      nombre: null,
+      cproductor: null,
+    });
   });
 
   it('guarda el creador que manda el servidor del cotizador', async () => {
@@ -1549,7 +1573,11 @@ describe('cotizaciones-rc · SSO de Sys2000 (intermediario que cotiza)', () => {
   });
 
   it('la emisión desde Nexus (canal o pago) lleva el productor y el usuario de quien cotizó', async () => {
-    const base = fila({ estado: 'pendiente_pago', pago: { intentos: [intento] }, creador: CREADOR });
+    const base = fila({
+      estado: 'pendiente_pago',
+      pago: { intentos: [intento] },
+      creador: CREADOR,
+    });
     vi.mocked(repo.reclamarEmisionCanal).mockResolvedValue(true);
     vi.mocked(repo.porCodigo).mockImplementation(async () => {
       const guardada = vi.mocked(repo.guardarPoliza).mock.calls[0]?.[1];
@@ -1580,5 +1608,106 @@ describe('cotizaciones-rc · SSO de Sys2000 (intermediario que cotiza)', () => {
       ncotizacion: CODIGO,
     });
     await espera();
+  });
+});
+
+describe('cotizaciones-rc · representante legal del tomador jurídico', () => {
+  const rep = { nombre: ' María   Gómez ', cedula: 'v12345678' };
+  const natural = { ...datos, tomador: { ...datos.tomador, tipoDoc: 'V' } };
+
+  it('valida nombre (2+ palabras, hasta 150) y cédula V/E con 6 a 9 dígitos, y la normaliza', () => {
+    expect(representanteDeBody(rep)).toEqual({
+      nombre: 'María Gómez',
+      cedula: 'V-12345678',
+    });
+    expect(
+      representanteDeBody({ nombre: 'Ana Pérez', cedula: 'E 1234567' })?.cedula,
+    ).toBe('E-1234567');
+    expect(representanteDeBody(undefined)).toBeNull();
+    expect(() =>
+      representanteDeBody({ nombre: 'María', cedula: 'V-12345678' }),
+    ).toThrow(/nombre y apellido/);
+    expect(() =>
+      representanteDeBody({ nombre: 'A '.repeat(80), cedula: 'V-12345678' }),
+    ).toThrow(/150/);
+    expect(() =>
+      representanteDeBody({ nombre: 'María Gómez', cedula: '12345678' }),
+    ).toThrow(/cedula/);
+    expect(() =>
+      representanteDeBody({ nombre: 'María Gómez', cedula: 'V-12345' }),
+    ).toThrow(/cedula/);
+    expect(() => representanteDeBody('texto')).toThrow(/representante/);
+  });
+
+  it('J o G lo exigen (400 «Falta el representante legal»); V/E no, y se ignora', () => {
+    const sinRep = { datos, representante: null };
+    expect(() => representanteParaEmitir(sinRep, undefined)).toThrow(
+      'Falta el representante legal.',
+    );
+    expect(representanteParaEmitir(sinRep, rep)).toEqual({
+      nombre: 'María Gómez',
+      cedula: 'V-12345678',
+    });
+    const g = {
+      datos: { ...datos, tomador: { ...datos.tomador, tipoDoc: 'G' } },
+      representante: null,
+    };
+    expect(() => representanteParaEmitir(g, {})).toThrow();
+    expect(
+      representanteParaEmitir(
+        { datos: natural, representante: null },
+        undefined,
+      ),
+    ).toBeNull();
+    expect(
+      representanteParaEmitir({ datos: natural, representante: null }, rep),
+    ).toBeNull();
+    // Ya guardado: el reintento de pago no lo vuelve a pedir.
+    expect(
+      representanteParaEmitir(
+        { datos, representante: { nombre: 'Luis Rojas', cedula: 'V-7654321' } },
+        undefined,
+      )?.nombre,
+    ).toBe('Luis Rojas');
+  });
+
+  it('la respuesta lo devuelve en datos.tomador (donde lo lee el cotizador); sin él, datos tal cual', () => {
+    const r = aRespuesta(fila());
+    expect(r.datos).toMatchObject({
+      tomador: {
+        tipoDoc: 'J',
+        representanteNombre: 'María Gómez',
+        representanteCedula: 'V-12345678',
+      },
+    });
+    expect(aRespuesta(fila({ representante: null })).datos).toEqual(datos);
+  });
+
+  it('checkout y emitir-pendiente: sin representante responde 400 y no llega a Pagos ni a la emisión; con él lo guarda', async () => {
+    vi.mocked(repo.porCodigo).mockResolvedValue(fila({ representante: null }));
+    const sin = await request(app)
+      .post(`/api/cotizaciones-rc/${CODIGO}/checkout`)
+      .set(KEY)
+      .send({ opcion: 'II', returnUrl: 'https://cotizador.test/' });
+    expect(sin.status).toBe(400);
+    expect(sin.body.message).toContain('Falta el representante legal');
+    const mal = await request(app)
+      .post(`/api/cotizaciones-rc/${CODIGO}/checkout`)
+      .set(KEY)
+      .send({
+        opcion: 'II',
+        returnUrl: 'https://cotizador.test/',
+        representante: { nombre: 'María', cedula: 'x' },
+      });
+    expect(mal.status).toBe(400);
+    const pend = await request(app)
+      .post(`/api/cotizaciones-rc/${CODIGO}/emitir-pendiente`)
+      .set(KEY)
+      .set('x-cotizador-origen', 'admin')
+      .send({ opcion: 'II' });
+    expect(pend.status).toBe(400);
+    expect(pend.body.message).toContain('Falta el representante legal');
+    expect(startCheckoutLink).not.toHaveBeenCalled();
+    expect(repo.guardarRepresentante).not.toHaveBeenCalled();
   });
 });

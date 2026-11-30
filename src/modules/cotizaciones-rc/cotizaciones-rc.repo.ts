@@ -30,7 +30,7 @@ export async function crear(
     RETURNING crc_id AS id, crc_codigo AS codigo, crc_producto AS producto, crc_estado AS estado, crc_origen AS origen,
       crc_tomador_nombre AS "tomadorNombre", crc_tomador_documento AS "tomadorDocumento",
       crc_tomador_correo AS "tomadorCorreo", crc_moneda AS moneda, crc_opcion AS opcion, crc_datos AS datos,
-      crc_pago AS pago, crc_poliza AS poliza, crc_error AS error, crc_correo_poliza AS "correoPoliza", crc_creador AS creador, crc_expira_en AS "expiraEn",
+      crc_pago AS pago, crc_poliza AS poliza, crc_error AS error, crc_correo_poliza AS "correoPoliza", crc_creador AS creador, crc_representante AS representante, crc_expira_en AS "expiraEn",
       crc_created_at AS "createdAt", crc_updated_at AS "updatedAt"`;
   return rows[0];
 }
@@ -42,7 +42,7 @@ export async function porCodigo(
     SELECT crc_id AS id, crc_codigo AS codigo, crc_producto AS producto, crc_estado AS estado, crc_origen AS origen,
       crc_tomador_nombre AS "tomadorNombre", crc_tomador_documento AS "tomadorDocumento",
       crc_tomador_correo AS "tomadorCorreo", crc_moneda AS moneda, crc_opcion AS opcion, crc_datos AS datos,
-      crc_pago AS pago, crc_poliza AS poliza, crc_error AS error, crc_correo_poliza AS "correoPoliza", crc_creador AS creador, crc_expira_en AS "expiraEn",
+      crc_pago AS pago, crc_poliza AS poliza, crc_error AS error, crc_correo_poliza AS "correoPoliza", crc_creador AS creador, crc_representante AS representante, crc_expira_en AS "expiraEn",
       crc_created_at AS "createdAt", crc_updated_at AS "updatedAt"
     FROM cotizacion_rc WHERE crc_codigo = ${codigo} LIMIT 1`;
   return rows[0] ?? null;
@@ -67,7 +67,7 @@ export async function listar(f: FiltroLista): Promise<FilaCotizacion[]> {
     SELECT crc_id AS id, crc_codigo AS codigo, crc_producto AS producto, crc_estado AS estado, crc_origen AS origen,
       crc_tomador_nombre AS "tomadorNombre", crc_tomador_documento AS "tomadorDocumento",
       crc_tomador_correo AS "tomadorCorreo", crc_moneda AS moneda, crc_opcion AS opcion, NULL::jsonb AS datos,
-      crc_pago AS pago, crc_poliza AS poliza, crc_error AS error, crc_correo_poliza AS "correoPoliza", crc_creador AS creador, crc_expira_en AS "expiraEn",
+      crc_pago AS pago, crc_poliza AS poliza, crc_error AS error, crc_correo_poliza AS "correoPoliza", crc_creador AS creador, crc_representante AS representante, crc_expira_en AS "expiraEn",
       crc_created_at AS "createdAt", crc_updated_at AS "updatedAt"
     FROM cotizacion_rc
     WHERE (${f.vigencia}::text = 'todas'
@@ -233,6 +233,16 @@ export async function registrosDePago(
   return prisma.$queryRaw<RegistroPago[]>`
     SELECT proveedor, estado, monto FROM pagos.registros_pago
     WHERE ref_ibp = ${referencia} ORDER BY updated_at DESC LIMIT 5`;
+}
+
+/** Representante legal del tomador J/G (legitimación de capitales): se guarda al mandar a pagar o emitir. */
+export async function guardarRepresentante(
+  codigo: string,
+  representante: { nombre: string; cedula: string },
+): Promise<void> {
+  await prisma.$executeRaw`
+    UPDATE cotizacion_rc SET crc_representante = ${JSON.stringify(representante)}::jsonb
+    WHERE crc_codigo = ${codigo}`;
 }
 
 /** PDF «Condicionado y anexos» de la opción que se mandó a pagar (lo genera el cotizador al pedir el checkout). */
