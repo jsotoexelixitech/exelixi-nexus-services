@@ -33,6 +33,7 @@ import {
   adjuntosQueCaben,
   alternativaDe,
   anexosDeCheckout,
+  representanteParaEmitir,
   armarCobro,
   armarCorreoPoliza,
   armarPolizaGuardada,
@@ -308,6 +309,8 @@ export async function crearCheckout(codigoRaw: unknown, body: unknown) {
   const b = esObj(body) ? body : {};
   const alt = alternativaDe(fila.datos, b.opcion);
   const emisiones = emisionesDeOpcion(fila.datos, alt);
+  // Tomador J/G: sin representante legal no se manda a pagar (el servidor no depende solo del front).
+  const representante = representanteParaEmitir(fila, b.representante);
   const moneda = monedaDeCobro(fila.moneda);
   const hoy = new Date().toISOString().slice(0, 10);
   const tasa =
@@ -399,6 +402,8 @@ export async function crearCheckout(codigoRaw: unknown, body: unknown) {
   const ok = await repo.guardarCheckout(fila.codigo, alt.opcion, { intentos });
   if (!ok)
     throw new AppError(`La cotización ${fila.codigo} ya no admite pago.`, 409);
+  if (representante)
+    await repo.guardarRepresentante(fila.codigo, representante);
   const anexos = await guardarAnexosDeOpcion(fila.codigo, alt.opcion, b.anexos);
   logger.info(
     `[cotizaciones-rc] checkout ${fila.codigo} opcion=${alt.opcion} polizas=${polizas.map((p) => `${p.cramo}:${p.prima}`).join('+')} totalVes=${totalVes} sid=${link.sid} anexos=${anexos ? anexos.pdf.length : 0} bytes`,
@@ -993,6 +998,7 @@ export async function emitirPendiente(
   const b = esObj(body) ? body : {};
   const alt = alternativaDe(fila.datos, b.opcion);
   emisionesDeOpcion(fila.datos, alt);
+  const representante = representanteParaEmitir(fila, b.representante);
   const previa = canalDe(fila.pago);
   if (aMedias && previa && previa.opcion !== alt.opcion) {
     throw new AppError(
@@ -1000,6 +1006,8 @@ export async function emitirPendiente(
       409,
     );
   }
+  if (representante)
+    await repo.guardarRepresentante(fila.codigo, representante);
   await guardarAnexosDeOpcion(fila.codigo, alt.opcion, b.anexos);
   await reclamarYEmitirCanal(fila.codigo, alt.opcion);
   void enviarCorreoPoliza(fila.codigo);

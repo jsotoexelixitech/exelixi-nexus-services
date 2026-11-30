@@ -103,12 +103,11 @@ export interface CreadorCotizacion {
 }
 
 const textoONull = (v: unknown, max: number): string | null =>
-  typeof v === 'string' || typeof v === 'number'
-    ? texto(v, max) || null
-    : null;
+  typeof v === 'string' || typeof v === 'number' ? texto(v, max) || null : null;
 
 const enteroPositivo = (v: unknown): number | null => {
-  const s = typeof v === 'number' ? String(v) : typeof v === 'string' ? v.trim() : '';
+  const s =
+    typeof v === 'number' ? String(v) : typeof v === 'string' ? v.trim() : '';
   return /^\d{1,10}$/.test(s) && Number(s) > 0 ? Number(s) : null;
 };
 
@@ -138,7 +137,11 @@ export function actorDeEmision(creador: unknown): Obj {
   return {
     ...(c.cproductor ? { productor: c.cproductor } : {}),
     ...(c.cusuario
-      ? { cusuario: /^\d{1,10}$/.test(c.cusuario) ? Number(c.cusuario) : c.cusuario }
+      ? {
+          cusuario: /^\d{1,10}$/.test(c.cusuario)
+            ? Number(c.cusuario)
+            : c.cusuario,
+        }
       : {}),
   };
 }
@@ -153,7 +156,11 @@ export interface EmitidaPor {
 export function emitidaPorDe(creador: unknown): EmitidaPor {
   const c = creadorDe(creador);
   return c
-    ? { modo: 'intermediario', nombre: c.nombre ?? c.canal, cproductor: c.cproductor }
+    ? {
+        modo: 'intermediario',
+        nombre: c.nombre ?? c.canal,
+        cproductor: c.cproductor,
+      }
     : { modo: 'web', nombre: null, cproductor: null };
 }
 
@@ -628,9 +635,79 @@ export interface FilaCotizacion {
   correoPoliza: unknown;
   /** Intermediario que cotizó (CreadorCotizacion) o null (web). */
   creador?: unknown;
+  /** Representante legal del tomador J/G ({ nombre, cedula }) o null. */
+  representante?: unknown;
   expiraEn: Date;
   createdAt: Date;
   updatedAt: Date | null;
+}
+
+export interface Representante {
+  nombre: string;
+  cedula: string;
+}
+
+const CEDULA_REPRESENTANTE = /^([VE])[-\s]?(\d{6,9})$/i;
+
+/**
+ * Representante legal que manda el cotizador ({ nombre, cedula }): nombre y apellido (2+ palabras, hasta 150) y cédula
+ * V/E con 6 a 9 dígitos, normalizada a V-12345678. null si no viene; 400 si viene mal.
+ */
+export function representanteDeBody(v: unknown): Representante | null {
+  if (v === undefined || v === null) return null;
+  if (!esObj(v))
+    throw new AppError('representante debe ser { nombre, cedula }.', 400);
+  const nombre = String(v.nombre ?? '')
+    .trim()
+    .replace(/\s+/g, ' ');
+  if (nombre.length > 150)
+    throw new AppError(
+      'representante.nombre no puede pasar de 150 caracteres.',
+      400,
+    );
+  if (nombre.length < 5 || nombre.split(' ').length < 2)
+    throw new AppError(
+      'representante.nombre debe tener nombre y apellido.',
+      400,
+    );
+  const m = CEDULA_REPRESENTANTE.exec(String(v.cedula ?? '').trim());
+  if (!m)
+    throw new AppError(
+      'representante.cedula debe ser V o E y de 6 a 9 dígitos (ej. V-12345678).',
+      400,
+    );
+  return { nombre, cedula: `${m[1].toUpperCase()}-${m[2]}` };
+}
+
+/** El tomador guardado es persona jurídica: RIF tipo J o G. */
+export function tomadorEsJuridico(datos: unknown): boolean {
+  const t = esObj(datos) && esObj(datos.tomador) ? datos.tomador : {};
+  return /^[JG]/i.test(String(t.tipoDoc ?? '').trim());
+}
+
+/** Representante ya guardado en la fila (si es válido). */
+export function representanteGuardado(
+  f: Pick<FilaCotizacion, 'representante'>,
+): Representante | null {
+  try {
+    return representanteDeBody(f.representante);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Representante a usar al mandar a pagar o emitir: el del cuerpo (validado) o, si no viene, el ya guardado. Con tomador
+ * J/G es obligatorio (400 «Falta el representante legal»); con V/E/P se ignora y no se guarda.
+ */
+export function representanteParaEmitir(
+  f: Pick<FilaCotizacion, 'datos' | 'representante'>,
+  body: unknown,
+): Representante | null {
+  if (!tomadorEsJuridico(f.datos)) return null;
+  const r = representanteDeBody(body) ?? representanteGuardado(f);
+  if (!r) throw new AppError('Falta el representante legal.', 400);
+  return r;
 }
 
 export const vencida = (
@@ -971,6 +1048,20 @@ export const correoPolizaEnviado = (v: unknown): boolean =>
   esObj(v) && !!v.enviadoEn;
 
 /** Lo que sale por la API: sin los hashes de los tokens del callback de pago. */
+/** `datos` con el representante legal dentro de `tomador` (donde lo lee el cotizador); sin él, tal cual se guardó. */
+function datosConRepresentante(f: FilaCotizacion): unknown {
+  const r = representanteGuardado(f);
+  if (!r || !esObj(f.datos)) return f.datos;
+  return {
+    ...f.datos,
+    tomador: {
+      ...(esObj(f.datos.tomador) ? f.datos.tomador : {}),
+      representanteNombre: r.nombre,
+      representanteCedula: r.cedula,
+    },
+  };
+}
+
 export function aRespuesta(f: FilaCotizacion, conDatos = true) {
   const pago = esObj(f.pago) ? f.pago : null;
   const ultimo = intentosDe(pago).slice(-1)[0];
@@ -996,7 +1087,7 @@ export function aRespuesta(f: FilaCotizacion, conDatos = true) {
     creadaEn: f.createdAt,
     expiraEn: f.expiraEn,
     actualizadaEn: f.updatedAt,
-    ...(conDatos ? { datos: f.datos } : {}),
+    ...(conDatos ? { datos: datosConRepresentante(f) } : {}),
     pago:
       ultimo || pagado
         ? {

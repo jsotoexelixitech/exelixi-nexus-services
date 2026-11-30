@@ -10,9 +10,12 @@
  *   PATCH /api/cotizaciones-rc/:codigo/estado          → canal (solo x-cotizador-origen: admin): registra la emisión con
  *                                                        recibo pendiente (x-api-key)
  *   POST  /api/cotizaciones-rc/:codigo/checkout        → manda a pagar: URL del módulo de Pagos; acepta `anexos`
- *                                                        { nombre, base64 } (PDF de condicionado y anexos) (x-api-key)
+ *                                                        { nombre, base64 } (PDF de condicionado y anexos) y
+ *                                                        `representante` { nombre, cedula } (obligatorio si el tomador
+ *                                                        es J o G) (x-api-key)
  *   POST  /api/cotizaciones-rc/:codigo/emitir-pendiente → canal (solo x-cotizador-origen: admin): emite sin pago la opción
- *                                                        { opcion }; el recibo queda pendiente de cobro (x-api-key)
+ *                                                        { opcion, representante? }; el recibo queda pendiente de cobro
+ *                                                        (x-api-key)
  *   POST  /api/cotizaciones-rc/:codigo/reintentar     → reintenta emisión, cobro o correo de la póliza (x-api-key)
  *   POST  /api/cotizaciones-rc/pago-callback/:codigo   → aviso de pagos-api (notifyUrl); token por intento, sin API key
  *
