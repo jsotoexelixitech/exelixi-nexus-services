@@ -9,6 +9,7 @@ import logger from '../../utils/logger';
 import {
   appendProductToUrl,
   resolveSsoFlowProduct,
+  withPersonasProductForTarget,
 } from '../../utils/flow-product';
 
 /** Línea de detalle en checkout Pagos (metadata SSO). */
@@ -639,7 +640,9 @@ export class AuthController {
 
       // Cotización de SysIP: entra por el mismo target que el RCV de siempre (OCR), ya no salta a Emisión.
       const ssoTarget = target;
-      const productHint = resolveSsoFlowProduct(metadata);
+      // Productos de personas con target propio (viajero-local, vida…): cadena de personas, no RCV.
+      const flowMetadata = withPersonasProductForTarget(target, metadata);
+      const productHint = resolveSsoFlowProduct(flowMetadata);
       const submodulo = await findSubmoduloForSsoTarget(ssoTarget as string, {
         empresaId,
         product: productHint,
@@ -712,7 +715,7 @@ export class AuthController {
       // 5. Generar token din?mico con metadata
       const { generateSsoToken, buildAccessUrl } =
         await import('../../utils/tenant-token');
-      const product = resolveSsoFlowProduct(metadata, {
+      const product = resolveSsoFlowProduct(flowMetadata, {
         submoduloUrl: submodulo.url,
         submoduloNombre: submodulo.nombre,
       });
