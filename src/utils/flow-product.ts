@@ -7,6 +7,43 @@ function isFlowProduct(value: string): value is FlowProduct {
 }
 
 /**
+ * Targets SSO de productos de personas que SysIP manda con su propio nombre (tarjetas Nexus del
+ * marketplace: xform «viajero-local-nexus» → target «viajero-local», etc.). No tienen submódulo
+ * propio: entran por la cadena de personas (OCR con `product=funerario`), igual que «funerario».
+ * Sin esto caían al OCR genérico como RCV y pedían licencia y carnet (30-nov-2026, QA).
+ */
+const PERSONAS_SSO_TARGETS = new Set<string>([
+  'vida',
+  '4en1',
+  'viajero-local',
+  'salud-individual',
+  'salud-familiar',
+  'accidentes-personales',
+  'accidentes-individual',
+  'combinado-personas',
+  'combinado-familiar',
+  'funerario-familiar',
+]);
+
+export function isPersonasSsoTarget(target: unknown): boolean {
+  return PERSONAS_SSO_TARGETS.has(String(target ?? '').trim().toLowerCase());
+}
+
+/**
+ * Si el target es de personas y la metadata no trae un producto válido, fija `product: 'funerario'`.
+ * Un `product` válido que ya venga en la metadata se respeta.
+ */
+export function withPersonasProductForTarget<T extends object>(
+  target: unknown,
+  metadata: T,
+): T {
+  if (!isPersonasSsoTarget(target)) return metadata;
+  const raw = String((metadata as { product?: unknown })?.product ?? '').trim();
+  if (isFlowProduct(raw)) return metadata;
+  return { ...metadata, product: 'funerario' };
+}
+
+/**
  * Infiere el producto del flujo desde URL del submódulo o nombres (módulo/submódulo).
  * Funerario solo si `?product=funerario` o el nombre contiene "funerar".
  * Patrimoniales si `?product=patrimoniales` o el nombre contiene "patrimonial".
