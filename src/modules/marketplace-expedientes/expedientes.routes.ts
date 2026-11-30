@@ -36,6 +36,14 @@ import {
   vistaHistorico,
 } from './expedientes.historico';
 import { caracasParts } from './expedientes.domain';
+import {
+  escribirExcelHistorico,
+  historicoExcelQuerySchema,
+  historicoListadoQuerySchema,
+  listarPolizasHistoricas,
+  nombreExcelHistorico,
+} from './expedientes.historico-listado';
+import { XLSX_CONTENT_TYPE } from './expedientes.excel';
 import { revisarHuellas, vistaHuellas } from './expedientes.huellas';
 import { ejecutarRifCompartido } from './expedientes.rif-compartido';
 import { corregirNombres } from './expedientes.nombres';
@@ -256,6 +264,51 @@ router.get(
   internoLimiter,
   sesion,
   h(async (_req, res) => ok(res, await vistaHistorico())),
+);
+
+/** Listado paginado de las pólizas cargadas + resumen con los mismos filtros (solo lectura). */
+router.get(
+  '/historico/polizas',
+  internoLimiter,
+  sesion,
+  h(async (req, res) => {
+    const q = historicoListadoQuerySchema.parse(req.query);
+    return ok(res, await listarPolizasHistoricas(q));
+  }),
+);
+
+/** Excel (hoja Detalle + hoja Resumen) con los mismos filtros; por streaming, sin cargar todo. */
+router.get(
+  '/historico/polizas/excel',
+  internoLimiter,
+  sesion,
+  async (req, res) => {
+    try {
+      const q = historicoExcelQuerySchema.parse(req.query);
+      const fecha = caracasParts(new Date()).fecha;
+      res.setHeader('Content-Type', XLSX_CONTENT_TYPE);
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="${nombreExcelHistorico(fecha)}"`,
+      );
+      res.setHeader('Cache-Control', 'no-store');
+      await escribirExcelHistorico(res, q);
+    } catch (err) {
+      if (res.headersSent) {
+        logger.error(
+          `[expedientes] excel histórico: ${err instanceof Error ? err.message : 'error'}`,
+        );
+        return void res.destroy();
+      }
+      res.removeHeader('Content-Disposition');
+      if (err instanceof ZodError)
+        return fail(res, 400, 'Los datos proporcionados no son válidos.');
+      logger.error(
+        `[expedientes] excel histórico: ${err instanceof Error ? err.message : 'error'}`,
+      );
+      return fail(res, 500, 'Error interno del monitor de expedientes.');
+    }
+  },
 );
 
 /**
