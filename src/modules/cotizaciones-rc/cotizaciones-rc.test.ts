@@ -830,7 +830,7 @@ describe('cotizaciones-rc · correo automático de la póliza', () => {
     expect(body.attachments.map((x) => x.filename)).toEqual([
       'Poliza_28-1-1100018992.pdf',
       'Recibo_900.pdf',
-      'Condicionado_y_anexos.pdf',
+      'Condicionado_y_anexos_28-1-1100018992_ACME_C_A.pdf',
     ]);
     expect(vi.mocked(repo.guardarCorreoPoliza).mock.calls[0][1]).toMatchObject({
       a: 'a@acme.com',
@@ -838,7 +838,7 @@ describe('cotizaciones-rc · correo automático de la póliza', () => {
       adjuntos: [
         'Poliza_28-1-1100018992.pdf',
         'Recibo_900.pdf',
-        'Condicionado_y_anexos.pdf',
+        'Condicionado_y_anexos_28-1-1100018992_ACME_C_A.pdf',
       ],
     });
   });
