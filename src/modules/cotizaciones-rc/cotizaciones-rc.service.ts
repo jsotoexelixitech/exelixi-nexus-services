@@ -33,7 +33,9 @@ import {
   adjuntosQueCaben,
   alternativaDe,
   anexosDeCheckout,
+  representanteDeBody,
   representanteParaEmitir,
+  tomadorEsJuridico,
   armarCobro,
   armarCorreoPoliza,
   armarPolizaGuardada,
@@ -202,6 +204,23 @@ export async function registrarEmisionPendiente(
       `La cotización ${fila.codigo} ya está ${fila.estado}.`,
       409,
     );
+  // La póliza ya está emitida en Sis2000: el representante legal (J/G) se guarda si viene bien, pero no se exige aquí
+  // (rechazar el aviso dejaría la cotización sin registrar la emisión). El cotizador lo exige antes de emitir.
+  if (tomadorEsJuridico(fila.datos)) {
+    const representante = (() => {
+      try {
+        return representanteDeBody(b.representante);
+      } catch {
+        return null;
+      }
+    })();
+    if (representante)
+      await repo.guardarRepresentante(fila.codigo, representante);
+    else
+      logger.warn(
+        `[cotizaciones-rc] ${fila.codigo}: emisión directa J/G registrada sin representante legal válido`,
+      );
+  }
   return obtener(fila.codigo);
 }
 
