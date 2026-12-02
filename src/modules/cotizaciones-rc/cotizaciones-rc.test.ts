@@ -572,6 +572,44 @@ describe('cotizaciones-rc · rutas', () => {
     ).toBe(400);
   });
 
+  it('la emisión directa de un tomador J guarda el representante legal que manda el cotizador (sin exigirlo)', async () => {
+    const base = fila();
+    const d = base.datos as { tomador?: Record<string, unknown> } & Record<
+      string,
+      unknown
+    >;
+    const juridica = fila({
+      datos: {
+        ...d,
+        tomador: { ...(d.tomador ?? {}), tipoDoc: 'J' },
+      } as FilaCotizacion['datos'],
+    });
+    vi.mocked(repo.porCodigo).mockResolvedValue(juridica);
+    vi.mocked(repo.marcarEmitidaPendiente).mockResolvedValue(true);
+    vi.mocked(repo.guardarRepresentante).mockClear();
+    const res = await request(app)
+      .patch(`/api/cotizaciones-rc/${CODIGO}/estado`)
+      .set({ ...KEY, 'x-cotizador-origen': 'admin' })
+      .send({
+        estado: 'emitida',
+        opcion: 'I',
+        poliza: { cnpoliza: '28-1-9' },
+        representante: { nombre: 'Ana Pérez', cedula: 'v12345678' },
+      });
+    expect(res.status).toBe(200);
+    expect(vi.mocked(repo.guardarRepresentante).mock.calls[0]).toEqual([
+      CODIGO,
+      { nombre: 'Ana Pérez', cedula: 'V-12345678' },
+    ]);
+    vi.mocked(repo.guardarRepresentante).mockClear();
+    const sin = await request(app)
+      .patch(`/api/cotizaciones-rc/${CODIGO}/estado`)
+      .set({ ...KEY, 'x-cotizador-origen': 'admin' })
+      .send({ estado: 'emitida', opcion: 'I', poliza: { cnpoliza: '28-1-9' } });
+    expect(sin.status).toBe(200);
+    expect(repo.guardarRepresentante).not.toHaveBeenCalled();
+  });
+
   it('lista sin el JSON completo, con filtros saneados: vigentes por defecto y el historial completo a pedido', async () => {
     vi.mocked(repo.listar).mockResolvedValue([fila({ datos: null })]);
     const res = await request(app)
