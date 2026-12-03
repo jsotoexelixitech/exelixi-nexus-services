@@ -12,6 +12,14 @@ import { randomUUID } from 'crypto';
 import prisma from '../../config/prisma';
 import { marcaArchivoCambiado } from './expedientes.huellas';
 import {
+  alteracionActiva,
+  archivoDuplicado,
+  EVENTO_POSIBLE_ALTERACION,
+  evaluarAlteracion,
+  marcaAlteracion,
+  requiereRevision,
+} from './expedientes.alteracion';
+import {
   ejecutarRifCompartido,
   rifCompartidoActivo,
 } from './expedientes.rif-compartido';
@@ -1720,6 +1728,8 @@ export class ExpedientesService {
           validadoPor: r?.validadoPor ?? null,
           decision: r?.decision ?? null,
           /** 24-nov: el archivo guardado hoy no es el que se analizó (solo aviso; no cambia el estado). */
+          /** 3-dic: posible alteración (nivel, motivos, fuentes) para el monitor; solo uso interno. */
+          alteracion: r ? marcaAlteracion(r) : null,
           archivoCambiado: r
             ? marcaArchivoCambiado(r)
               ? { ...marcaArchivoCambiado(r), validadoEn: r.validadoEn ?? null }
@@ -1779,6 +1789,22 @@ export class ExpedientesService {
   }
 
   /** 24-nov: expedientes con un documento cuyo archivo guardado hoy ya no es el analizado. */
+  /** 3-dic: expedientes con un documento marcado como posible alteración (sospecha o alta). */
+  private async idsAlteracion(): Promise<number[]> {
+    const rows = await prisma.mktExpedienteRequisito.findMany({
+      where: { estado: { in: ['validado', 'observado'] }, ref: { not: null } },
+      select: {
+        expedienteId: true,
+        diagnostico: true,
+        analisisRef: true,
+        ref: true,
+      },
+    });
+    return Array.from(
+      new Set(rows.filter((r) => marcaAlteracion(r)).map((r) => r.expedienteId)),
+    );
+  }
+
   private async idsArchivoCambiado(): Promise<number[]> {
     const rows = await prisma.mktExpedienteRequisito.findMany({
       where: { estado: { in: ['validado', 'observado'] }, ref: { not: null } },
@@ -1875,6 +1901,10 @@ export class ExpedientesService {
     if (q.archivoCambiado) {
       const ac = await this.idsArchivoCambiado();
       ids = ids ? ids.filter((i) => ac.includes(i)) : ac;
+    }
+    if (q.alteracion) {
+      const al = await this.idsAlteracion();
+      ids = ids ? ids.filter((i) => al.includes(i)) : al;
     }
     if (q.canal || q.productor) {
       const delActor = await this.idsDeActor(where, q.canal, q.productor);
@@ -3148,6 +3178,22 @@ export class ExpedientesService {
         proximoAnalisis: proximo,
       });
     } else {
+      // 3-dic: posible documento alterado (apagado por defecto). Usa lo leído en esta misma
+      // llamada (o lo guardado) y el hash; sin IA extra. Nivel sospecha/alta impide validar.
+      if (alteracionActiva()) {
+        const duplicado = await archivoDuplicado(
+          data.archivoHash as string | null | undefined,
+          exp.id,
+          exp.aseguradoKey,
+        );
+        const bloque = evaluarAlteracion({
+          tipo: r.tipo,
+          extraido: d.lectura !== undefined ? d.lectura?.extraido : r.ocrDatos,
+          duplicado,
+        });
+        if (bloque.nivel !== 'sin_senales' || bloque.informativo?.length)
+          diag.alteracion = bloque;
+      }
       ({ estado, motivo } = estadoPorDiagnostico(diag));
       Object.assign(data, {
         estado,
@@ -3186,6 +3232,12 @@ export class ExpedientesService {
       motivoAnalisis: diag.motivoAnalisis ?? null,
       diagnostico: diag,
     });
+    if (requiereRevision(diag.alteracion))
+      await this.evento(exp.id, EVENTO_POSIBLE_ALTERACION, 'ia', {
+        tipo: r.tipo,
+        nivel: diag.alteracion?.nivel ?? null,
+        fuentes: diag.alteracion?.fuentes ?? [],
+      });
     const { completadoAhora } = await this.recalcularEstado(exp.id, d.config);
     return { estado, motivo, completadoAhora, diagnostico: diag };
   }

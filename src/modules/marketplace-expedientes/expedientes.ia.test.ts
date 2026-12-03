@@ -3237,3 +3237,70 @@ describe('v14: diferenciaConfundible (placa y seriales)', () => {
     expect(diferenciaConfundible('988AAH', '988AA')).toBeNull();
   });
 });
+
+describe('posible documento alterado (3-dic): integración con la validación IA', () => {
+  const ALTERADO = {
+    ...LECTURA_OK.certificado,
+    alteracion: 'alta',
+    motivosAlteracion: ['Placa nítida sobre fondo gastado'],
+  };
+
+  afterEach(() => {
+    delete process.env.EXPEDIENTES_ALTERACION_ENABLED;
+  });
+
+  it('flag apagado: aunque el OCR traiga señales, el comportamiento es el de siempre (validado, sin bloque)', async () => {
+    lee(REF.certificado, ALTERADO);
+    const id = await crearRcv('P-ALT0', { documentos: ['certificado'] });
+    expect(req(id, 'certificado').estado).toBe('validado');
+    expect(req(id, 'certificado').diagnostico.alteracion).toBeUndefined();
+  });
+
+  it('Gemini devuelve alta con datos que coinciden → observado, NO validado, motivo interno', async () => {
+    process.env.EXPEDIENTES_ALTERACION_ENABLED = 'true';
+    lee(REF.certificado, ALTERADO);
+    const id = await crearRcv('P-ALT1', { documentos: ['certificado'] });
+    const r = req(id, 'certificado');
+    expect(r.estado).toBe('observado');
+    expect(r.motivo).toBe('Posible documento alterado: revisar');
+    expect(r.validadoEn).toBeNull();
+    expect(r.diagnostico.resultado).toBe('coincide');
+    expect(r.diagnostico.alteracion).toMatchObject({
+      nivel: 'alta',
+      fuentes: ['ia'],
+      motivos: ['Placa nítida sobre fondo gastado'],
+    });
+    expect(exp(id).estadoDocumental).toBe('incompleto');
+    const ev = db.mktExpedienteEvento
+      ._rows()
+      .filter(
+        (e: any) => e.expedienteId === id && e.tipo === 'posible_alteracion',
+      );
+    expect(ev).toHaveLength(1);
+  });
+
+  it('con el flag activo y un documento limpio → validado como siempre', async () => {
+    process.env.EXPEDIENTES_ALTERACION_ENABLED = 'true';
+    lee(REF.certificado, {
+      ...LECTURA_OK.certificado,
+      textosPlantilla: ['Certificado de Circulación'],
+      alteracion: 'sin_senales',
+    });
+    const id = await crearRcv('P-ALT2', { documentos: ['certificado'] });
+    expect(req(id, 'certificado').estado).toBe('validado');
+    expect(req(id, 'certificado').diagnostico.alteracion).toBeUndefined();
+  });
+
+  it('«Certificado de Registación» con datos que coinciden → observado', async () => {
+    process.env.EXPEDIENTES_ALTERACION_ENABLED = 'true';
+    lee(REF.certificado, {
+      ...LECTURA_OK.certificado,
+      textosPlantilla: ['Certificado de Registación'],
+    });
+    const id = await crearRcv('P-ALT3', { documentos: ['certificado'] });
+    expect(req(id, 'certificado')).toMatchObject({
+      estado: 'observado',
+      motivo: 'Posible documento alterado: revisar',
+    });
+  });
+});

@@ -317,6 +317,16 @@ export const listQuerySchema = z.object({
           : undefined,
     z.boolean().optional(),
   ),
+  /** 3-dic: solo pólizas con un documento marcado como posible alteración. */
+  alteracion: z.preprocess(
+    (v) =>
+      v === true || v === 'true' || v === '1'
+        ? true
+        : v === false || v === 'false' || v === '0'
+          ? false
+          : undefined,
+    z.boolean().optional(),
+  ),
   page: z.coerce.number().int().min(1).max(10_000).optional(),
   pageSize: z.coerce.number().int().min(1).max(200).optional(),
 });

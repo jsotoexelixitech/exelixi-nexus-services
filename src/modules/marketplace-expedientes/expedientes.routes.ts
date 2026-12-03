@@ -45,6 +45,10 @@ import {
 } from './expedientes.historico-listado';
 import { XLSX_CONTENT_TYPE } from './expedientes.excel';
 import { revisarHuellas, vistaHuellas } from './expedientes.huellas';
+import {
+  estadoAlteracion,
+  revisarAlteracionRetro,
+} from './expedientes.alteracion';
 import { ejecutarRifCompartido } from './expedientes.rif-compartido';
 import { corregirNombres } from './expedientes.nombres';
 import {
@@ -436,6 +440,51 @@ router.post(
     return ok(res, r);
   }),
 );
+// ─── Posible documento alterado: revisión retroactiva (sin IA; solo marca y evento) ────
+
+router.get(
+  '/alteracion',
+  internoLimiter,
+  sesion,
+  h(async (_req, res) => ok(res, estadoAlteracion())),
+);
+
+/**
+ * Admin: `vistaPrevia` (por defecto true) cuenta cuántos documentos quedarían marcados SIN llamar a
+ * IA ni escribir. Filtros: `tipos` (p. ej. ["certificado","licencia"]) y `dias` (por defecto 30).
+ * Con `vistaPrevia:false` marca por lotes con tope `limite` (por defecto 200, máx. 500). No cambia
+ * el estado de ningún documento.
+ */
+router.post(
+  '/alteracion',
+  internoLimiter,
+  sesion,
+  admin,
+  sinSso,
+  h(async (req, res) => {
+    const b = (req.body ?? {}) as Record<string, unknown>;
+    if (b.vistaPrevia !== undefined && typeof b.vistaPrevia !== 'boolean')
+      throw new AppError('vistaPrevia debe ser true o false.', 400);
+    if (
+      b.tipos !== undefined &&
+      (!Array.isArray(b.tipos) || b.tipos.some((t) => typeof t !== 'string'))
+    )
+      throw new AppError('tipos debe ser una lista de textos.', 400);
+    for (const k of ['dias', 'limite'] as const)
+      if (b[k] !== undefined && !Number.isInteger(b[k]))
+        throw new AppError(`${k} debe ser un número entero.`, 400);
+    const r = await revisarAlteracionRetro({
+      vistaPrevia: b.vistaPrevia !== false,
+      tipos: b.tipos as string[] | undefined,
+      dias: b.dias as number | undefined,
+      limite: b.limite as number | undefined,
+      actor: actorDe(req),
+    });
+    if ('omitido' in r) return fail(res, 409, r.motivo);
+    return ok(res, r);
+  }),
+);
+
 /**
  * Admin: RIF de la empresa tomadora ya validado en otra póliza cubre las demás de esa empresa.
  * `vistaPrevia` (por defecto true) cuenta sin escribir. Solo el RIF jurídico; sin correos ni IA.

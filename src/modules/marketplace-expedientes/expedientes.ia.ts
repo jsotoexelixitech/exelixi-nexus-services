@@ -13,6 +13,12 @@
 import { createHash } from 'crypto';
 import type { DatosCotizacion } from './expedientes.cotizacion';
 import { caracasParts, requisitoLabel } from './expedientes.domain';
+import {
+  MENSAJE_ALTERACION_CLIENTE,
+  MOTIVO_ALTERACION,
+  requiereRevision,
+  type BloqueAlteracion,
+} from './expedientes.alteracion';
 
 export const RESULTADOS_IA = [
   'coincide',
@@ -97,6 +103,12 @@ export type MotivoAnalisis =
  *   en la cédula, «RAMON» registrado): misma persona, queda `difiere` (informativo).
  */
 export const VERSION_COMPARADOR = 14;
+/*
+ * 3-dic-2026, SIN subir la versión del comparador: posible documento alterado (ver
+ * expedientes.alteracion.ts). El bloque `alteracion` del diagnóstico (nivel sospecha/alta) impide
+ * validar: el requisito queda observado con «Posible documento alterado: revisar». Apagado por
+ * defecto (EXPEDIENTES_ALTERACION_ENABLED); sin el bloque el comportamiento es el de siempre.
+ */
 
 /**
  * La v4 a la v7 solo cambian contra quién se compara en personas y licencias (y el orden
@@ -158,6 +170,8 @@ export interface Diagnostico {
   /** Auditoría: modelo de Gemini que leyó el documento y los intentados en la cadena del OCR. */
   modelo?: string | null;
   modelos?: { modelo: string; resultado: string }[];
+  /** 3-dic: señales de documento alterado (solo con EXPEDIENTES_ALTERACION_ENABLED). */
+  alteracion?: BloqueAlteracion;
 }
 
 export interface LecturaOcr {
@@ -2601,6 +2615,9 @@ export function estadoPorDiagnostico(d: Diagnostico): {
 } {
   switch (d.resultado) {
     case 'coincide':
+      // Posible alteración: nunca se valida solo; lo revisa una persona (sin rechazo automático).
+      if (requiereRevision(d.alteracion))
+        return { estado: 'observado', motivo: MOTIVO_ALTERACION };
       return { estado: 'validado', motivo: null };
     case 'no_coincide':
     case 'ilegible':
@@ -2618,8 +2635,13 @@ export function estadoPorDiagnostico(d: Diagnostico): {
  * ni nombres. El detalle queda solo en el monitor.
  */
 export function motivoParaAsegurado(
-  d: Pick<Diagnostico, 'resultado' | 'campos'>,
+  d: Pick<Diagnostico, 'resultado' | 'campos'> & {
+    alteracion?: Diagnostico['alteracion'];
+  },
 ): string {
+  // Neutral: pide una foto original, sin acusar ni mencionar la causa.
+  if (d.resultado === 'coincide' && requiereRevision(d.alteracion))
+    return MENSAJE_ALTERACION_CLIENTE;
   if (d.resultado === 'ilegible')
     return 'No se pudo leer el documento. Envíe una imagen más nítida y completa.';
   if (d.resultado === 'sin_certeza')
