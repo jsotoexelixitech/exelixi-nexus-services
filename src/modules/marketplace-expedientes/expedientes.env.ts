@@ -15,6 +15,15 @@ export function expedientesEnabled(): boolean {
   return flag('EXPEDIENTES_ENABLED');
 }
 
+/**
+ * EXPEDIENTES_ACCESO_POLIZA=true (apagada por defecto): acceso del asegurado a /expediente SIN
+ * código al correo, con cédula/RIF + número de póliza (o placa en RCV). Requiere EXPEDIENTES_ENABLED.
+ * Apagada: POST /publico/acceso-poliza responde 404 y el portal oculta la opción.
+ */
+export function accesoPolizaEnabled(): boolean {
+  return expedientesEnabled() && flag('EXPEDIENTES_ACCESO_POLIZA');
+}
+
 export function expedientesJobsEnabled(): boolean {
   return expedientesEnabled() && flag('EXPEDIENTES_JOBS_ENABLED');
 }

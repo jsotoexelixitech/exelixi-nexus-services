@@ -20,6 +20,7 @@ import { requirePortalAdmin } from '../portal/portal-admin.middleware';
 import { AppError } from '../../utils/app-error';
 import logger from '../../utils/logger';
 import {
+  accesoPolizaEnabled,
   expedientesAccesoLibre,
   expedientesEnabled,
   expedientesJobsManualPermitido,
@@ -47,10 +48,7 @@ import { XLSX_CONTENT_TYPE } from './expedientes.excel';
 import { revisarHuellas, vistaHuellas } from './expedientes.huellas';
 import { ejecutarRifCompartido } from './expedientes.rif-compartido';
 import { corregirNombres } from './expedientes.nombres';
-import {
-  ejecutarSincronizacionPagos,
-  vistaPagos,
-} from './expedientes.pagos';
+import { ejecutarSincronizacionPagos, vistaPagos } from './expedientes.pagos';
 import {
   requireListaMonitor,
   requireSinSso,
@@ -82,6 +80,11 @@ import {
 } from './expedientes.ocr-canal';
 import { ejecutarJob } from './expedientes.jobs';
 import { leerMultipart } from './expedientes.files';
+import {
+  accesoPolizaSchema,
+  accesoPorPoliza,
+  MENSAJE_DATOS_NO_COINCIDEN,
+} from './expedientes.acceso-poliza';
 import {
   claveAsegurado,
   CODIGO_MINUTOS,
@@ -402,7 +405,6 @@ router.post(
   }),
 );
 
-
 // ─── Archivo cambiado después de analizarse (huella sha256 vía OCR; solo aviso, sin correos) ────
 
 /** Estado de la revisión y último resumen. Solo cifras. */
@@ -450,7 +452,8 @@ router.post(
     const vp = req.body?.vistaPrevia;
     if (vp !== undefined && typeof vp !== 'boolean')
       throw new AppError('vistaPrevia debe ser true o false.', 400);
-    if (!expedientesEnabled()) return fail(res, 409, 'EXPEDIENTES_ENABLED apagado');
+    if (!expedientesEnabled())
+      return fail(res, 409, 'EXPEDIENTES_ENABLED apagado');
     const r = await ejecutarRifCompartido(svc, {
       vistaPrevia: vp !== false,
       actor: actorDe(req),
@@ -806,7 +809,7 @@ const MSG_ESPERA = {
 /** Clave por documento (no por IP): frena el reparto del ataque entre muchas IP. */
 function claveDocumento(req: Request): string {
   const b = (req.body ?? {}) as Record<string, unknown>;
-  return `doc:${claveAsegurado(b.tipoDoc, b.documento) ?? 'invalido'}`;
+  return `doc:${claveAsegurado(b.tipoDoc, b.documento ?? b.numeroDoc) ?? 'invalido'}`;
 }
 
 const verificarIpLimiter = rateLimit({
@@ -882,6 +885,63 @@ router.post(
       res,
       await verificarCodigo(body.tipoDoc, body.documento, body.codigo),
     );
+  }),
+);
+
+// ─── Público: acceso sin código (cédula/RIF + póliza o placa) ──────────────
+
+const polizaIpLimiter = rateLimit({
+  windowMs: QUINCE_MIN,
+  max: 20,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  message: MSG_ESPERA,
+});
+const polizaDocLimiter = rateLimit({
+  windowMs: QUINCE_MIN,
+  max: 10,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  keyGenerator: (req) => `poliza:${claveDocumento(req)}`,
+  message: MSG_ESPERA,
+});
+/** Solo cuentan los intentos fallidos (respuesta >= 400) por documento. */
+const polizaFallosLimiter = rateLimit({
+  windowMs: QUINCE_MIN,
+  max: 5,
+  skipSuccessfulRequests: true,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  keyGenerator: (req) => `fallo:${claveDocumento(req)}`,
+  message: MSG_ESPERA,
+});
+
+/** Para que el portal sepa si ofrece la opción (flag apagado = la oculta). */
+router.get(
+  '/publico/acceso-poliza/estado',
+  publicoLimiter,
+  h(async (_req, res) => ok(res, { habilitado: accesoPolizaEnabled() })),
+);
+
+/** Cédula/RIF + póliza o placa → token de un enlace de 60 minutos limitado a esa póliza. */
+router.post(
+  '/publico/acceso-poliza',
+  (_req, res, next) => {
+    if (!accesoPolizaEnabled()) {
+      res
+        .status(404)
+        .json({ status: 'error', success: false, message: 'No disponible.' });
+      return;
+    }
+    next();
+  },
+  polizaIpLimiter,
+  polizaDocLimiter,
+  polizaFallosLimiter,
+  h(async (req, res) => {
+    const body = accesoPolizaSchema.safeParse(req.body ?? {});
+    if (!body.success) throw new AppError(MENSAJE_DATOS_NO_COINCIDEN, 422);
+    return ok(res, await accesoPorPoliza(body.data));
   }),
 );
 

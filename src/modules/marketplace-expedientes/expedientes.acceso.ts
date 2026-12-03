@@ -21,6 +21,7 @@ import {
   aseguradoKey,
   emailValido,
   esPendiente,
+  requisitoLabel,
   requisitosAplicables,
   estadoSinFila,
 } from './expedientes.domain';
@@ -59,7 +60,7 @@ const tipoDocSchema = z.preprocess(
       .toUpperCase(),
   z.enum(TIPOS_DOC_PORTAL),
 );
-const documentoSchema = z.preprocess(
+export const documentoSchema = z.preprocess(
   (v) => String(v ?? '').replace(/\D/g, ''),
   z.string().regex(/^\d{5,12}$/, 'Indique un número de documento válido.'),
 );
@@ -130,6 +131,13 @@ export async function expedientesAccesibles(
     },
     orderBy: { emitidaEn: 'desc' },
   });
+  return conPendientes(exps, config);
+}
+
+export async function conPendientes(
+  exps: MktExpediente[],
+  config: Awaited<ReturnType<typeof svc.getConfig>>,
+): Promise<MktExpediente[]> {
   if (!exps.length) return [];
   const exclusiones = await svc.exclusionesActivas();
   const activos = exps.filter((e) => !estaExcluido(e, exclusiones));
