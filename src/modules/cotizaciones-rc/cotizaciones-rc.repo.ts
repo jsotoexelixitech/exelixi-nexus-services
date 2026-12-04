@@ -22,15 +22,15 @@ export async function crear(
   const codigo = generarCodigo(c.producto, ahora.getFullYear(), id);
   const rows = await prisma.$queryRaw<FilaCotizacion[]>`
     INSERT INTO cotizacion_rc
-      (crc_id, crc_codigo, crc_producto, crc_origen, crc_tomador_nombre, crc_tomador_documento, crc_tomador_correo,
-       crc_moneda, crc_datos, crc_creador, crc_expira_en)
+      (crc_id, crc_codigo, crc_producto, crc_estado, crc_origen, crc_tomador_nombre, crc_tomador_documento, crc_tomador_correo,
+       crc_moneda, crc_datos, crc_creador, crc_revision, crc_expira_en)
     VALUES
-      (${id}, ${codigo}, ${c.producto}, ${c.origen}, ${c.tomadorNombre}, ${c.tomadorDocumento}, ${c.tomadorCorreo},
-       ${c.moneda}, ${json(c.datos)}::jsonb, ${c.creador ? json(c.creador) : null}::jsonb, CURRENT_TIMESTAMP + make_interval(days => ${DIAS_VIGENCIA}::int))
+      (${id}, ${codigo}, ${c.producto}, ${c.estado}, ${c.origen}, ${c.tomadorNombre}, ${c.tomadorDocumento}, ${c.tomadorCorreo},
+       ${c.moneda}, ${json(c.datos)}::jsonb, ${c.creador ? json(c.creador) : null}::jsonb, ${json(c.revision)}::jsonb, CURRENT_TIMESTAMP + make_interval(days => ${DIAS_VIGENCIA}::int))
     RETURNING crc_id AS id, crc_codigo AS codigo, crc_producto AS producto, crc_estado AS estado, crc_origen AS origen,
       crc_tomador_nombre AS "tomadorNombre", crc_tomador_documento AS "tomadorDocumento",
       crc_tomador_correo AS "tomadorCorreo", crc_moneda AS moneda, crc_opcion AS opcion, crc_datos AS datos,
-      crc_pago AS pago, crc_poliza AS poliza, crc_error AS error, crc_correo_poliza AS "correoPoliza", crc_creador AS creador, crc_expira_en AS "expiraEn",
+      crc_pago AS pago, crc_poliza AS poliza, crc_error AS error, crc_correo_poliza AS "correoPoliza", crc_creador AS creador, crc_revision AS revision, crc_expira_en AS "expiraEn",
       crc_created_at AS "createdAt", crc_updated_at AS "updatedAt"`;
   return rows[0];
 }
@@ -42,7 +42,7 @@ export async function porCodigo(
     SELECT crc_id AS id, crc_codigo AS codigo, crc_producto AS producto, crc_estado AS estado, crc_origen AS origen,
       crc_tomador_nombre AS "tomadorNombre", crc_tomador_documento AS "tomadorDocumento",
       crc_tomador_correo AS "tomadorCorreo", crc_moneda AS moneda, crc_opcion AS opcion, crc_datos AS datos,
-      crc_pago AS pago, crc_poliza AS poliza, crc_error AS error, crc_correo_poliza AS "correoPoliza", crc_creador AS creador, crc_expira_en AS "expiraEn",
+      crc_pago AS pago, crc_poliza AS poliza, crc_error AS error, crc_correo_poliza AS "correoPoliza", crc_creador AS creador, crc_revision AS revision, crc_expira_en AS "expiraEn",
       crc_created_at AS "createdAt", crc_updated_at AS "updatedAt"
     FROM cotizacion_rc WHERE crc_codigo = ${codigo} LIMIT 1`;
   return rows[0] ?? null;
@@ -67,14 +67,14 @@ export async function listar(f: FiltroLista): Promise<FilaCotizacion[]> {
     SELECT crc_id AS id, crc_codigo AS codigo, crc_producto AS producto, crc_estado AS estado, crc_origen AS origen,
       crc_tomador_nombre AS "tomadorNombre", crc_tomador_documento AS "tomadorDocumento",
       crc_tomador_correo AS "tomadorCorreo", crc_moneda AS moneda, crc_opcion AS opcion, NULL::jsonb AS datos,
-      crc_pago AS pago, crc_poliza AS poliza, crc_error AS error, crc_correo_poliza AS "correoPoliza", crc_creador AS creador, crc_expira_en AS "expiraEn",
+      crc_pago AS pago, crc_poliza AS poliza, crc_error AS error, crc_correo_poliza AS "correoPoliza", crc_creador AS creador, crc_revision AS revision, crc_expira_en AS "expiraEn",
       crc_created_at AS "createdAt", crc_updated_at AS "updatedAt"
     FROM cotizacion_rc
     WHERE (${f.vigencia}::text = 'todas'
            OR (${f.vigencia}::text = 'vencidas'
                AND crc_expira_en <= CURRENT_TIMESTAMP AND crc_estado IN ('cotizada', 'pendiente_pago'))
            OR (${f.vigencia}::text = 'vigentes'
-               AND (crc_expira_en > CURRENT_TIMESTAMP OR crc_estado IN ('pagada', 'emitida'))))
+               AND (crc_expira_en > CURRENT_TIMESTAMP OR crc_estado IN ('pagada', 'emitida', 'en_revision', 'rechazada'))))
       AND (${f.codigo}::text IS NULL OR crc_codigo ILIKE '%' || ${f.codigo}::text || '%')
       AND (${f.texto}::text IS NULL OR crc_tomador_nombre ILIKE '%' || ${f.texto}::text || '%'
            OR crc_tomador_documento ILIKE '%' || ${f.texto}::text || '%')
@@ -300,4 +300,24 @@ export async function guardarCorreoPoliza(
 ): Promise<void> {
   await prisma.$executeRaw`
     UPDATE cotizacion_rc SET crc_correo_poliza = ${json(correo)}::jsonb WHERE crc_codigo = ${codigo}`;
+}
+
+/**
+ * Resuelve la revisión técnica de forma atómica: solo una cotización en_revision pasa a cotizada (aprobada) o
+ * rechazada. Al aprobar, los 15 días de vigencia empiezan a contar desde la aprobación.
+ */
+export async function resolverRevision(
+  codigo: string,
+  estado: 'cotizada' | 'rechazada',
+  revision: unknown,
+): Promise<boolean> {
+  const n = await prisma.$executeRaw`
+    UPDATE cotizacion_rc
+    SET crc_estado = ${estado}, crc_revision = ${json(revision)}::jsonb,
+        crc_expira_en = CASE WHEN ${estado}::text = 'cotizada'
+                             THEN CURRENT_TIMESTAMP + make_interval(days => ${DIAS_VIGENCIA}::int)
+                             ELSE crc_expira_en END,
+        crc_updated_at = CURRENT_TIMESTAMP
+    WHERE crc_codigo = ${codigo} AND crc_estado = 'en_revision'`;
+  return n > 0;
 }

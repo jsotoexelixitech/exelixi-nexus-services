@@ -13,6 +13,9 @@
  *                                                        { nombre, base64 } (PDF de condicionado y anexos) (x-api-key)
  *   POST  /api/cotizaciones-rc/:codigo/emitir-pendiente → canal (solo x-cotizador-origen: admin): emite sin pago la opción
  *                                                        { opcion }; el recibo queda pendiente de cobro (x-api-key)
+ *   POST  /api/cotizaciones-rc/:codigo/revision/aprobar → canal (solo x-cotizador-origen: admin + x-cotizador-firma): Técnica
+ *                                                        aprueba una cotización en_revision → cotizada { actor }
+ *   POST  /api/cotizaciones-rc/:codigo/revision/rechazar → ídem: en_revision → rechazada { actor, motivo } (motivo obligatorio)
  *   POST  /api/cotizaciones-rc/:codigo/reintentar     → reintenta emisión, cobro o correo de la póliza (x-api-key)
  *   POST  /api/cotizaciones-rc/pago-callback/:codigo   → aviso de pagos-api (notifyUrl); token por intento, sin API key
  *
@@ -144,6 +147,32 @@ router.post(
     });
   },
 );
+
+/**
+ * Aprobar / rechazar la revisión técnica: solo el servidor del cotizador (origen admin + firma HMAC del cuerpo crudo).
+ * Quién es Técnica lo decide ese servidor (COTIZADOR_TECNICA_*) y manda el actor dentro del cuerpo firmado.
+ */
+for (const accion of ['aprobar', 'rechazar'] as const) {
+  router.post(
+    `/:codigo/revision/${accion}`,
+    async (req: Request, res: Response) => {
+      soloCanal(
+        req,
+        'La revisión técnica se resuelve solo desde el cotizador (área Técnica).',
+      );
+      svc.verificarFirmaCotizador(
+        req.headers[CABECERA_ORIGEN],
+        (req as Request & { rawBody?: Buffer }).rawBody,
+        req.headers[CABECERA_FIRMA],
+      );
+      const fila =
+        accion === 'aprobar'
+          ? await svc.aprobarRevision(req.params.codigo, req.body)
+          : await svc.rechazarRevision(req.params.codigo, req.body);
+      res.json({ success: true, data: aRespuesta(fila) });
+    },
+  );
+}
 
 router.post('/:codigo/reintentar', async (req: Request, res: Response) => {
   res.json({

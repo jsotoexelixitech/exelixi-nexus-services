@@ -100,6 +100,18 @@ app.post(
     },
   }),
 );
+// Aprobar / rechazar la revisión técnica de una cotización: igual, cuerpo crudo para la firma HMAC del cotizador.
+app.post(
+  /^\/api\/cotizaciones-rc\/[A-Za-z0-9-]+\/revision\/(aprobar|rechazar)\/?$/,
+  apiKeyGuard,
+  express.json({
+    limit: '64kb',
+    verify: (req, _res, buf) => {
+      (req as express.Request & { rawBody?: Buffer }).rawBody =
+        Buffer.from(buf);
+    },
+  }),
+);
 // Logo de la marca de una empresa: llega en base64 (hasta 1 MB de imagen). Solo con API key.
 app.put(
   /^\/api\/companies\/\d+\/marca\/logo\/?$/,
