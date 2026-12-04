@@ -170,20 +170,49 @@ describe('revisión técnica · dominio', () => {
 
   it('verificarOpcionPagable: sin revisión guardada (anterior) no se toca; con ella exige aprobación', () => {
     const o = { opcion: 'I' as const, limite: 2_000_000, prima: 1 };
-    expect(() => verificarOpcionPagable(o, null)).not.toThrow();
-    expect(() => verificarOpcionPagable(o, revisionEn())).toThrow(/Técnica/);
+    expect(() => verificarOpcionPagable(o, null, 'USD')).not.toThrow();
+    expect(() => verificarOpcionPagable(o, revisionEn(), 'USD')).toThrow(
+      /Técnica/,
+    );
     expect(() =>
       verificarOpcionPagable(
         o,
         revisionEn({ resolucion: { estado: 'aprobada' } }),
+        'USD',
       ),
     ).not.toThrow();
     expect(() =>
-      verificarOpcionPagable({ ...o, limite: 5_000_000 }, revisionEn()),
+      verificarOpcionPagable({ ...o, limite: 5_000_000 }, revisionEn(), 'USD'),
     ).toThrow(/máxima/);
     expect(() =>
-      verificarOpcionPagable({ ...o, limite: 900_000 }, revisionEn()),
+      verificarOpcionPagable({ ...o, limite: 900_000 }, revisionEn(), 'USD'),
     ).not.toThrow();
+  });
+
+  it('Bs.: se compara en dólares con la tasa; sin tasa queda en revisión', () => {
+    const bs = (limite: number) => ({
+      ...datos([limite], 'I'),
+      moneda: 'Bs.',
+    });
+    expect(decidirRevision(bs(50_000_000), undefined, 100).estado).toBe(
+      'cotizada',
+    );
+    const r = decidirRevision(bs(200_000_000), undefined, 100);
+    expect(r.estado).toBe('en_revision');
+    expect(r.revision).toMatchObject({ sumaUsd: 2_000_000, tasa: 100 });
+    expect(() => decidirRevision(bs(500_000_000), undefined, 100)).toThrow(
+      /máximo/,
+    );
+    const sin = decidirRevision(bs(1_000), undefined, null);
+    expect(sin.estado).toBe('en_revision');
+    expect(sin.revision.tasa).toBeNull();
+    const o = { opcion: 'I' as const, limite: 50_000_000, prima: 1 };
+    expect(() =>
+      verificarOpcionPagable(o, { ...revisionEn(), tasa: 100 }, 'Bs.'),
+    ).not.toThrow();
+    expect(() =>
+      verificarOpcionPagable(o, { ...revisionEn(), tasa: null }, 'Bs.'),
+    ).toThrow(/Técnica/);
   });
 
   it('correos de aviso: vacía = ninguno; limpia, valida y quita duplicados', () => {

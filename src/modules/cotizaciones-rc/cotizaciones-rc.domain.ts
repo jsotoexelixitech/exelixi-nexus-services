@@ -1058,6 +1058,9 @@ export function aRespuesta(f: FilaCotizacion, conDatos = true) {
 // «Suma» de una cotización = `limite` de la alternativa elegida (datos.opcionElegida) o, si no hay elegida, la mayor.
 // `limite` de cada alternativa: RCG = suma asegurada de la opción; RCP/RCE = el mayor límite anual por evento/año
 // póliza entre los productos de la opción (con «Ambas», el de mayor monto; las pólizas no se suman entre sí).
+// Moneda: las cotas están en dólares. USD y EUR se comparan tal cual (no hay tasa del euro); una cotización en Bs. se
+// convierte a dólares con la tasa BCV del día de la cotización (revision.tasa). Si esa tasa no se pudo leer, la
+// cotización en Bs. queda en revisión (nunca se deja pasar por no poder convertir) y no se aplica el tope.
 // Las dos cotas son configurables y las decide el servidor, nunca el navegador.
 
 export const REVISION_DESDE_DEFECTO = 1_000_000;
@@ -1108,7 +1111,12 @@ export interface ResolucionRevision {
 export interface RevisionCotizacion {
   /** true = la suma superó el umbral al guardarla. */
   requerida: boolean;
+  /** Suma de la cotización, en su moneda. */
   suma: number;
+  /** Cotizaciones en Bs.: suma en dólares con la tasa BCV del día (null si no se pudo leer). */
+  sumaUsd?: number | null;
+  /** Cotizaciones en Bs.: tasa BCV usada para convertir (null si no se pudo leer). */
+  tasa?: number | null;
   desde: number;
   maxima: number;
   solicitadaEn: string;
@@ -1128,25 +1136,53 @@ export function sumaDeCotizacion(datos: unknown): number {
   return e ? e.limite : Math.max(...limites.map((l) => l.limite));
 }
 
-/** Estado inicial y registro de revisión de una cotización nueva. Más del tope: 400. */
+export const esMonedaBs = (moneda: unknown): boolean => {
+  const m = String(moneda ?? '')
+    .trim()
+    .toUpperCase();
+  return m.startsWith('BS') || m === 'VES';
+};
+
+/** Suma de referencia en dólares: la misma si no es Bs.; en Bs., dividida por la tasa (null sin tasa). */
+const aDolares = (
+  monto: number,
+  moneda: unknown,
+  tasa: number | null | undefined,
+): number | null =>
+  !esMonedaBs(moneda) ? monto : tasa && tasa > 0 ? monto / tasa : null;
+
+/**
+ * Estado inicial y registro de revisión de una cotización nueva. Más del tope: 400. `tasaBs`: tasa BCV del día para
+ * las cotizaciones en Bs. (null = no se pudo leer: queda en revisión).
+ */
 export function decidirRevision(
   datos: unknown,
   u: UmbralesRevision = umbralesRevision(),
+  tasaBs: number | null = null,
   ahora: Date = new Date(),
 ): Pick<CotizacionNueva, 'estado' | 'revision'> {
   const suma = sumaDeCotizacion(datos);
-  if (suma > u.maxima) {
+  const moneda = esObj(datos) ? datos.moneda : null;
+  const bs = esMonedaBs(moneda);
+  const ref = aDolares(suma, moneda, tasaBs);
+  if (ref !== null && ref > u.maxima) {
     throw new AppError(
-      `La suma asegurada (${suma.toLocaleString('es-VE')}) supera el máximo que se cotiza (${u.maxima.toLocaleString('es-VE')}).`,
+      `La suma asegurada (${suma.toLocaleString('es-VE')}${bs ? ` Bs., unos ${Math.round(ref).toLocaleString('es-VE')} USD` : ''}) supera el máximo que se cotiza (${u.maxima.toLocaleString('es-VE')}).`,
       400,
     );
   }
-  const requerida = suma > u.desde;
+  const requerida = ref === null || ref > u.desde;
   return {
     estado: requerida ? 'en_revision' : 'cotizada',
     revision: {
       requerida,
       suma,
+      ...(bs
+        ? {
+            sumaUsd: ref === null ? null : Math.round(ref * 100) / 100,
+            tasa: tasaBs && tasaBs > 0 ? tasaBs : null,
+          }
+        : {}),
       desde: u.desde,
       maxima: u.maxima,
       solicitadaEn: ahora.toISOString(),
@@ -1170,17 +1206,19 @@ export function revisionDe(v: unknown): RevisionCotizacion | null {
 export function verificarOpcionPagable(
   alt: Alternativa,
   revision: unknown,
+  moneda: unknown,
   u: UmbralesRevision = umbralesRevision(),
 ): void {
   const r = revisionDe(revision);
   if (!r) return;
-  if (alt.limite > u.maxima) {
+  const ref = aDolares(alt.limite, moneda, r.tasa);
+  if (ref !== null && ref > u.maxima) {
     throw new AppError(
       `La opción ${alt.opcion} supera la suma máxima que se cotiza (${u.maxima.toLocaleString('es-VE')}).`,
       409,
     );
   }
-  if (alt.limite > u.desde && r.resolucion?.estado !== 'aprobada') {
+  if ((ref === null || ref > u.desde) && r.resolucion?.estado !== 'aprobada') {
     throw new AppError(
       `La opción ${alt.opcion} supera ${u.desde.toLocaleString('es-VE')} y requiere la aprobación del área Técnica de La Mundial.`,
       409,
@@ -1206,6 +1244,7 @@ export function revisionPublica(v: unknown) {
   return {
     requerida: r.requerida,
     suma: r.suma,
+    sumaUsd: r.sumaUsd ?? null,
     desde: r.desde,
     maxima: r.maxima,
     solicitadaEn: r.solicitadaEn,
