@@ -66,6 +66,7 @@ import {
   evaluarRegistros,
   avisoReciboCaja,
   firmarCuerpo,
+  textoFirmaRuta,
   firmaValida,
   generarCodigo,
   normalizarCodigo,
@@ -171,6 +172,17 @@ beforeEach(() => {
   vi.resetAllMocks();
   delete process.env.COTIZACIONES_RC_VERIFICAR_PAGO;
   vi.mocked(repo.referenciaUsada).mockResolvedValue(false);
+});
+
+/** Cabeceras del canal como las manda el proxy del cotizador: origen admin + firma de método, ruta y timestamp. */
+const canal = (metodo: string, ruta: string, ts = String(Date.now())) => ({
+  ...KEY,
+  'x-cotizador-origen': 'admin',
+  'x-cotizador-ts': ts,
+  'x-cotizador-firma': firmarCuerpo(
+    SECRETO,
+    textoFirmaRuta('admin', metodo, ruta, ts),
+  ),
 });
 
 describe('cotizaciones-rc · dominio', () => {
@@ -327,7 +339,7 @@ describe('cotizaciones-rc · rutas', () => {
     );
     const admin = await request(app)
       .get(`/api/cotizaciones-rc/${CODIGO}?admin=1`)
-      .set(KEY);
+      .set(canal('GET', `/api/cotizaciones-rc/${CODIGO}?admin=1`));
     expect(admin.status).toBe(200);
     expect(admin.body.data.vencida).toBe(true);
   });
@@ -550,7 +562,7 @@ describe('cotizaciones-rc · rutas', () => {
     vi.mocked(repo.marcarEmitidaPendiente).mockResolvedValue(true);
     const ok = await request(app)
       .patch(`/api/cotizaciones-rc/${CODIGO}/estado`)
-      .set({ ...KEY, 'x-cotizador-origen': 'admin' })
+      .set(canal('PATCH', `/api/cotizaciones-rc/${CODIGO}/estado`))
       .send({
         estado: 'emitida',
         opcion: 'I',
@@ -567,7 +579,7 @@ describe('cotizaciones-rc · rutas', () => {
       (
         await request(app)
           .patch(`/api/cotizaciones-rc/${CODIGO}/estado`)
-          .set({ ...KEY, 'x-cotizador-origen': 'admin' })
+          .set(canal('PATCH', `/api/cotizaciones-rc/${CODIGO}/estado`))
           .send({ estado: 'pagada' })
       ).status,
     ).toBe(400);
@@ -590,7 +602,7 @@ describe('cotizaciones-rc · rutas', () => {
     vi.mocked(repo.guardarRepresentante).mockClear();
     const res = await request(app)
       .patch(`/api/cotizaciones-rc/${CODIGO}/estado`)
-      .set({ ...KEY, 'x-cotizador-origen': 'admin' })
+      .set(canal('PATCH', `/api/cotizaciones-rc/${CODIGO}/estado`))
       .send({
         estado: 'emitida',
         opcion: 'I',
@@ -605,7 +617,7 @@ describe('cotizaciones-rc · rutas', () => {
     vi.mocked(repo.guardarRepresentante).mockClear();
     const sin = await request(app)
       .patch(`/api/cotizaciones-rc/${CODIGO}/estado`)
-      .set({ ...KEY, 'x-cotizador-origen': 'admin' })
+      .set(canal('PATCH', `/api/cotizaciones-rc/${CODIGO}/estado`))
       .send({ estado: 'emitida', opcion: 'I', poliza: { cnpoliza: '28-1-9' } });
     expect(sin.status).toBe(200);
     expect(repo.guardarRepresentante).not.toHaveBeenCalled();
@@ -617,7 +629,12 @@ describe('cotizaciones-rc · rutas', () => {
       .get(
         '/api/cotizaciones-rc?codigo=rcg-2026&q=acme&desde=2026-11-01&hasta=ayer',
       )
-      .set(KEY);
+      .set(
+        canal(
+          'GET',
+          '/api/cotizaciones-rc?codigo=rcg-2026&q=acme&desde=2026-11-01&hasta=ayer',
+        ),
+      );
     expect(res.status).toBe(200);
     expect(res.body.data[0]).not.toHaveProperty('datos');
     expect(vi.mocked(repo.listar).mock.calls[0][0]).toEqual({
@@ -628,14 +645,16 @@ describe('cotizaciones-rc · rutas', () => {
       desde: '2026-11-01',
       hasta: null,
     });
-    await request(app).get('/api/cotizaciones-rc?estado=vencida').set(KEY);
+    await request(app)
+      .get('/api/cotizaciones-rc?estado=vencida')
+      .set(canal('GET', '/api/cotizaciones-rc?estado=vencida'));
     expect(vi.mocked(repo.listar).mock.calls[1][0]).toMatchObject({
       estado: null,
       vigencia: 'vencidas',
     });
     await request(app)
       .get('/api/cotizaciones-rc?vigencia=todas&estado=emitida')
-      .set(KEY);
+      .set(canal('GET', '/api/cotizaciones-rc?vigencia=todas&estado=emitida'));
     expect(vi.mocked(repo.listar).mock.calls[2][0]).toMatchObject({
       estado: 'emitida',
       vigencia: 'todas',
@@ -1314,7 +1333,6 @@ describe('cotizaciones-rc · varias pólizas con un solo pago (RCP + RCE)', () =
   });
 
   describe('emitir como pendiente (canal, sin pago)', () => {
-    const ADMIN = { ...KEY, 'x-cotizador-origen': 'admin' };
     const PENDIENTE = {
       ok: false,
       pendiente: true,
@@ -1328,7 +1346,10 @@ describe('cotizaciones-rc · varias pólizas con un solo pago (RCP + RCE)', () =
     const emitirPendiente = (
       codigo: string,
       opcion: string,
-      h: Record<string, string> = ADMIN,
+      h: Record<string, string> = canal(
+        'POST',
+        `/api/cotizaciones-rc/${codigo}/emitir-pendiente`,
+      ),
     ) =>
       request(app)
         .post(`/api/cotizaciones-rc/${codigo}/emitir-pendiente`)
@@ -1544,131 +1565,6 @@ describe('cotizaciones-rc · varias pólizas con un solo pago (RCP + RCE)', () =
   });
 });
 
-// ─── SSO de Sys2000: quién cotiza (19-nov-2026) ─────────────────────────────
-
-describe('cotizaciones-rc · SSO de Sys2000 (intermediario que cotiza)', () => {
-  const CREADOR = {
-    modo: 'intermediario',
-    cusuario: '20364172',
-    cproductor: 1051,
-    crol: '7',
-    email: 'ana@lamundial.test',
-    nombre: 'ANA PÉREZ',
-    login: 'aperez',
-    canal: 'Corretaje X',
-  };
-
-  const crearConCreador = (creador: unknown) =>
-    request(app)
-      .post('/api/cotizaciones-rc')
-      .set(KEY)
-      .set('x-cotizador-origen', 'admin')
-      .send({ producto: 'rcg', datos, creador });
-
-  it('sanea el creador: solo modo intermediario con usuario o productor; lo demás es cotización web', () => {
-    expect(creadorDe(CREADOR)).toEqual(CREADOR);
-    expect(creadorDe({ ...CREADOR, cproductor: '1051', extra: 'x' })).toEqual(
-      CREADOR,
-    );
-    expect(
-      creadorDe({ ...CREADOR, cproductor: 'abc', cusuario: null }),
-    ).toBeNull();
-    expect(creadorDe({ cproductor: 1051 })).toBeNull();
-    expect(creadorDe(null)).toBeNull();
-    expect(
-      validarCotizacionNueva({ producto: 'rcg', datos, creador: CREADOR })
-        .creador,
-    ).toEqual(CREADOR);
-    expect(
-      validarCotizacionNueva({ producto: 'rcg', datos }).creador,
-    ).toBeNull();
-  });
-
-  it('emite con el productor y el usuario del creador; la cotización web no toca el body', () => {
-    expect(actorDeEmision(CREADOR)).toEqual({
-      productor: 1051,
-      cusuario: 20364172,
-    });
-    expect(
-      actorDeEmision({ ...CREADOR, cusuario: 'U7', cproductor: null }),
-    ).toEqual({
-      cusuario: 'U7',
-    });
-    expect(actorDeEmision(null)).toEqual({});
-  });
-
-  it('«Emitida por» sin login, correo ni cusuario', () => {
-    expect(emitidaPorDe(CREADOR)).toEqual({
-      modo: 'intermediario',
-      nombre: 'ANA PÉREZ',
-      cproductor: 1051,
-    });
-    expect(emitidaPorDe(null)).toEqual({
-      modo: 'web',
-      nombre: null,
-      cproductor: null,
-    });
-    const r = aRespuesta(fila({ creador: CREADOR }));
-    expect(r.emitidaPor).toEqual(emitidaPorDe(CREADOR));
-    expect(JSON.stringify(r.emitidaPor)).not.toMatch(/aperez|ana@|20364172/);
-    expect(aRespuesta(fila()).emitidaPor).toEqual({
-      modo: 'web',
-      nombre: null,
-      cproductor: null,
-    });
-  });
-
-  it('guarda el creador que manda el servidor del cotizador', async () => {
-    vi.mocked(repo.crear).mockResolvedValue(fila({ creador: CREADOR }));
-    const res = await crearConCreador(CREADOR);
-    expect(res.status).toBe(201);
-    expect(vi.mocked(repo.crear).mock.calls[0][0].creador).toEqual(CREADOR);
-    expect(res.body.data.emitidaPor).toEqual({
-      modo: 'intermediario',
-      nombre: 'ANA PÉREZ',
-      cproductor: 1051,
-    });
-  });
-
-  it('la emisión desde Nexus (canal o pago) lleva el productor y el usuario de quien cotizó', async () => {
-    const base = fila({
-      estado: 'pendiente_pago',
-      pago: { intentos: [intento] },
-      creador: CREADOR,
-    });
-    vi.mocked(repo.reclamarEmisionCanal).mockResolvedValue(true);
-    vi.mocked(repo.porCodigo).mockImplementation(async () => {
-      const guardada = vi.mocked(repo.guardarPoliza).mock.calls[0]?.[1];
-      return {
-        ...base,
-        opcion: 'II',
-        pago: { ...(base.pago as object), canal: { opcion: 'II' } },
-        ...(guardada ? { estado: 'emitida', poliza: guardada } : {}),
-      };
-    });
-    vi.mocked(nest.emitir).mockResolvedValue({
-      cnpoliza: '28-1-1',
-      cnrecibo: '1',
-      urlpoliza: 'https://sis.test/p.pdf',
-    });
-    vi.mocked(repo.reclamarCorreoPoliza).mockResolvedValue(false);
-
-    const res = await request(app)
-      .post(`/api/cotizaciones-rc/${CODIGO}/emitir-pendiente`)
-      .set({ ...KEY, 'x-cotizador-origen': 'admin' })
-      .send({ opcion: 'II' });
-    expect(res.status).toBe(200);
-    expect(vi.mocked(nest.emitir).mock.calls[0][0]).toMatchObject({
-      cramo: 28,
-      prima_total: 180,
-      productor: 1051,
-      cusuario: 20364172,
-      ncotizacion: CODIGO,
-    });
-    await espera();
-  });
-});
-
 describe('cotizaciones-rc · representante legal del tomador jurídico', () => {
   const rep = { nombre: ' María   Gómez ', cedula: 'v12345678' };
   const natural = { ...datos, tomador: { ...datos.tomador, tipoDoc: 'V' } };
@@ -1760,8 +1656,7 @@ describe('cotizaciones-rc · representante legal del tomador jurídico', () => {
     expect(mal.status).toBe(400);
     const pend = await request(app)
       .post(`/api/cotizaciones-rc/${CODIGO}/emitir-pendiente`)
-      .set(KEY)
-      .set('x-cotizador-origen', 'admin')
+      .set(canal('POST', `/api/cotizaciones-rc/${CODIGO}/emitir-pendiente`))
       .send({ opcion: 'II' });
     expect(pend.status).toBe(400);
     expect(pend.body.message).toContain('Falta el representante legal');
@@ -1776,6 +1671,9 @@ describe('cotizaciones-rc · asegurado distinto del tomador (iTop R-101155)', ()
     expect(nombreAseguradoDe({ tomador: { nombre: 'ACME C.A.' } }, 'ACME C.A.')).toBe('ACME C.A.');
     expect(nombreAseguradoDe({ asegurado: { nombre: '   ' } }, 'ACME C.A.')).toBe('ACME C.A.');
     expect(nombreAseguradoDe(null, 'ACME C.A.')).toBe('ACME C.A.');
+  });
+});
+
 describe('cotizaciones-rc · blindaje del cobro (producción)', () => {
   const urlAviso = `/api/cotizaciones-rc/pago-callback/${CODIGO}?t=${TOKEN}`;
   const pendiente = () =>
@@ -2059,5 +1957,182 @@ describe('cotizaciones-rc · blindaje del cobro (producción)', () => {
       );
       expect(canal.avisoCobro).toBeNull();
     });
+  });
+});
+
+// ─── SSO de Sys2000: quién cotiza (19-nov-2026) ─────────────────────────────
+
+describe('cotizaciones-rc · SSO de Sys2000 (intermediario que cotiza)', () => {
+  const CREADOR = {
+    modo: 'intermediario',
+    cusuario: '20364172',
+    cproductor: 1051,
+    crol: '7',
+    email: 'ana@lamundial.test',
+    nombre: 'ANA PÉREZ',
+    login: 'aperez',
+    canal: 'Corretaje X',
+  };
+
+  // El creador va dentro del cuerpo firmado por el servidor del cotizador.
+  const crearConCreador = (creador: unknown) =>
+    crearFirmada({ producto: 'rcg', datos, creador }, 'admin');
+
+  it('sanea el creador: solo modo intermediario con usuario o productor; lo demás es cotización web', () => {
+    expect(creadorDe(CREADOR)).toEqual(CREADOR);
+    expect(creadorDe({ ...CREADOR, cproductor: '1051', extra: 'x' })).toEqual(
+      CREADOR,
+    );
+    expect(
+      creadorDe({ ...CREADOR, cproductor: 'abc', cusuario: null }),
+    ).toBeNull();
+    expect(creadorDe({ cproductor: 1051 })).toBeNull();
+    expect(creadorDe(null)).toBeNull();
+    expect(
+      validarCotizacionNueva({ producto: 'rcg', datos, creador: CREADOR })
+        .creador,
+    ).toEqual(CREADOR);
+    expect(
+      validarCotizacionNueva({ producto: 'rcg', datos }).creador,
+    ).toBeNull();
+  });
+
+  it('emite con el productor y el usuario del creador; la cotización web no toca el body', () => {
+    expect(actorDeEmision(CREADOR)).toEqual({
+      productor: 1051,
+      cusuario: 20364172,
+    });
+    expect(
+      actorDeEmision({ ...CREADOR, cusuario: 'U7', cproductor: null }),
+    ).toEqual({
+      cusuario: 'U7',
+    });
+    expect(actorDeEmision(null)).toEqual({});
+  });
+
+  it('«Emitida por» sin login, correo ni cusuario', () => {
+    expect(emitidaPorDe(CREADOR)).toEqual({
+      modo: 'intermediario',
+      nombre: 'ANA PÉREZ',
+      cproductor: 1051,
+    });
+    expect(emitidaPorDe(null)).toEqual({
+      modo: 'web',
+      nombre: null,
+      cproductor: null,
+    });
+    const r = aRespuesta(fila({ creador: CREADOR }));
+    expect(r.emitidaPor).toEqual(emitidaPorDe(CREADOR));
+    expect(JSON.stringify(r.emitidaPor)).not.toMatch(/aperez|ana@|20364172/);
+    expect(aRespuesta(fila()).emitidaPor).toEqual({
+      modo: 'web',
+      nombre: null,
+      cproductor: null,
+    });
+  });
+
+  it('guarda el creador que manda el servidor del cotizador', async () => {
+    vi.mocked(repo.crear).mockResolvedValue(fila({ creador: CREADOR }));
+    const res = await crearConCreador(CREADOR);
+    expect(res.status).toBe(201);
+    expect(vi.mocked(repo.crear).mock.calls[0][0].creador).toEqual(CREADOR);
+    expect(res.body.data.emitidaPor).toEqual({
+      modo: 'intermediario',
+      nombre: 'ANA PÉREZ',
+      cproductor: 1051,
+    });
+  });
+
+  it('la emisión desde Nexus (canal o pago) lleva el productor y el usuario de quien cotizó', async () => {
+    const base = fila({
+      estado: 'pendiente_pago',
+      pago: { intentos: [intento] },
+      creador: CREADOR,
+    });
+    vi.mocked(repo.reclamarEmisionCanal).mockResolvedValue(true);
+    vi.mocked(repo.porCodigo).mockImplementation(async () => {
+      const guardada = vi.mocked(repo.guardarPoliza).mock.calls[0]?.[1];
+      return {
+        ...base,
+        opcion: 'II',
+        pago: { ...(base.pago as object), canal: { opcion: 'II' } },
+        ...(guardada ? { estado: 'emitida', poliza: guardada } : {}),
+      };
+    });
+    vi.mocked(nest.emitir).mockResolvedValue({
+      cnpoliza: '28-1-1',
+      cnrecibo: '1',
+      urlpoliza: 'https://sis.test/p.pdf',
+    });
+    vi.mocked(repo.reclamarCorreoPoliza).mockResolvedValue(false);
+
+    const res = await request(app)
+      .post(`/api/cotizaciones-rc/${CODIGO}/emitir-pendiente`)
+      .set(canal('POST', `/api/cotizaciones-rc/${CODIGO}/emitir-pendiente`))
+      .send({ opcion: 'II' });
+    expect(res.status).toBe(200);
+    expect(vi.mocked(nest.emitir).mock.calls[0][0]).toMatchObject({
+      cramo: 28,
+      prima_total: 180,
+      productor: 1051,
+      cusuario: 20364172,
+      ncotizacion: CODIGO,
+    });
+    await espera();
+  });
+});
+
+// H5: «admin» no puede ser solo una cabecera + la API key global; hace falta la firma del servidor del cotizador.
+describe('rutas del canal: exigen firma del cotizador (x-cotizador-ts + x-cotizador-firma)', () => {
+  const SOLO_CABECERA = { ...KEY, 'x-cotizador-origen': 'admin' };
+  const RUTAS: Array<['get' | 'post' | 'patch', string]> = [
+    ['get', '/api/cotizaciones-rc'],
+    ['get', `/api/cotizaciones-rc/${CODIGO}?admin=1`],
+    ['patch', `/api/cotizaciones-rc/${CODIGO}/estado`],
+    ['post', `/api/cotizaciones-rc/${CODIGO}/emitir-pendiente`],
+  ];
+
+  it('con API key y cabecera admin pero sin firma responde 403 y no toca datos', async () => {
+    for (const [m, ruta] of RUTAS) {
+      const r = await request(app)[m](ruta).set(SOLO_CABECERA).send({});
+      expect(r.status, `${m} ${ruta}`).toBe(403);
+    }
+    expect(repo.listar).not.toHaveBeenCalled();
+    expect(repo.porCodigo).not.toHaveBeenCalled();
+  });
+
+  it('rechaza firma vencida, de otra ruta, de otro método o con otro secreto', async () => {
+    const ruta = `/api/cotizaciones-rc/${CODIGO}/emitir-pendiente`;
+    const viejo = String(Date.now() - 6 * 60 * 1000);
+    const casos = [
+      canal('POST', ruta, viejo),
+      canal('POST', `/api/cotizaciones-rc/OTRA-1/emitir-pendiente`),
+      canal('GET', ruta),
+      {
+        ...canal('POST', ruta),
+        'x-cotizador-firma': firmarCuerpo(
+          'otro-secreto-que-no-es-el-compartido-0123456789',
+          textoFirmaRuta('admin', 'POST', ruta, String(Date.now())),
+        ),
+      },
+    ];
+    for (const h of casos) {
+      const r = await request(app).post(ruta).set(h).send({ opcion: 'I' });
+      expect(r.status).toBe(403);
+    }
+    expect(repo.porCodigo).not.toHaveBeenCalled();
+  });
+
+  it('el detalle del cliente (sin ?admin=1) sigue sin firma; con firma válida el canal lista', async () => {
+    vi.mocked(repo.porCodigo).mockResolvedValueOnce(fila());
+    const cliente = await request(app)
+      .get(`/api/cotizaciones-rc/${CODIGO}`)
+      .set({ ...KEY, 'x-cotizador-origen': 'cliente' });
+    expect(cliente.status).toBe(200);
+    vi.mocked(repo.listar).mockResolvedValueOnce([]);
+    const lista = await request(app)
+      .get('/api/cotizaciones-rc?vigencia=todas')
+      .set(canal('GET', '/api/cotizaciones-rc?vigencia=todas'));
+    expect(lista.status).toBe(200);
   });
 });

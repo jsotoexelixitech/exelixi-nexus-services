@@ -50,6 +50,7 @@ import {
   correosRevision,
   decidirRevision,
   firmarCuerpo,
+  textoFirmaRuta,
   sumaDeCotizacion,
   umbralesRevision,
   validarCotizacionNueva,
@@ -120,6 +121,17 @@ beforeEach(() => {
   delete process.env.COTIZACIONES_RC_REVISION_CORREOS;
 });
 afterEach(() => vi.restoreAllMocks());
+
+/** Cabeceras del canal como las manda el proxy del cotizador: origen admin + firma de método, ruta y timestamp. */
+const canal = (metodo: string, ruta: string, ts = String(Date.now())) => ({
+  ...KEY,
+  'x-cotizador-origen': 'admin',
+  'x-cotizador-ts': ts,
+  'x-cotizador-firma': firmarCuerpo(
+    SECRETO,
+    textoFirmaRuta('admin', metodo, ruta, ts),
+  ),
+});
 
 describe('revisión técnica · dominio', () => {
   it('umbrales por defecto y configurables; valores inválidos vuelven al defecto', () => {
@@ -284,7 +296,7 @@ describe('revisión técnica · rutas', () => {
       expect(pago.status).toBe(409);
       const emitir = await request(app)
         .post(`/api/cotizaciones-rc/${CODIGO}/emitir-pendiente`)
-        .set({ ...KEY, 'x-cotizador-origen': 'admin' })
+        .set(canal('POST', `/api/cotizaciones-rc/${CODIGO}/emitir-pendiente`))
         .send({ opcion: 'I' });
       expect(emitir.status).toBe(409);
     }
