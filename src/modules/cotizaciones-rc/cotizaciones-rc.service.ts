@@ -38,6 +38,9 @@ import {
   tomadorEsJuridico,
   armarCobro,
   armarCorreoAprobada,
+  decidirRevision,
+  esMonedaBs,
+  umbralesRevision,
   armarCorreoPoliza,
   armarCorreoRevision,
   actorRevisionDe,
@@ -165,6 +168,16 @@ function codigoValido(v: unknown): string {
 
 export async function crear(body: unknown): Promise<FilaCotizacion> {
   const nueva = validarCotizacionNueva(body);
+  // En Bs. la suma se compara en dólares con la tasa BCV del día; sin tasa la cotización queda en revisión.
+  if (esMonedaBs(nueva.moneda)) {
+    const tasa = await nest
+      .tasaBcv(new Date().toISOString().slice(0, 10))
+      .catch(() => null);
+    Object.assign(
+      nueva,
+      decidirRevision(nueva.datos, umbralesRevision(), tasa),
+    );
+  }
   const fila = await repo.crear(nueva);
   logger.info(
     `[cotizaciones-rc] creada ${fila.codigo} producto=${fila.producto} origen=${fila.origen} estado=${fila.estado} productor=${nueva.creador?.cproductor ?? 'web'} cusuario=${nueva.creador?.cusuario ?? '-'}`,
@@ -261,6 +274,8 @@ async function resolverRevision(
   const revision: RevisionCotizacion = {
     requerida: true,
     suma: previa?.suma ?? 0,
+    ...(previa?.sumaUsd !== undefined ? { sumaUsd: previa.sumaUsd } : {}),
+    ...(previa?.tasa !== undefined ? { tasa: previa.tasa } : {}),
     desde: previa?.desde ?? 0,
     maxima: previa?.maxima ?? 0,
     solicitadaEn: previa?.solicitadaEn ?? fila.createdAt.toISOString(),
@@ -468,7 +483,7 @@ export async function crearCheckout(codigoRaw: unknown, body: unknown) {
   }
   const b = esObj(body) ? body : {};
   const alt = alternativaDe(fila.datos, b.opcion);
-  verificarOpcionPagable(alt, fila.revision);
+  verificarOpcionPagable(alt, fila.revision, fila.moneda);
   const emisiones = emisionesDeOpcion(fila.datos, alt);
   // Tomador J/G: sin representante legal no se manda a pagar (el servidor no depende solo del front).
   const representante = representanteParaEmitir(fila, b.representante);
@@ -1167,7 +1182,7 @@ export async function emitirPendiente(
     throw new AppError(`La cotización ${fila.codigo} venció (15 días).`, 410);
   const b = esObj(body) ? body : {};
   const alt = alternativaDe(fila.datos, b.opcion);
-  verificarOpcionPagable(alt, fila.revision);
+  verificarOpcionPagable(alt, fila.revision, fila.moneda);
   emisionesDeOpcion(fila.datos, alt);
   const representante = representanteParaEmitir(fila, b.representante);
   const previa = canalDe(fila.pago);
