@@ -3,9 +3,12 @@
  *
  * Endpoints del bridge inter-módulo:
  *   POST /api/flow/start                 → inicia un flujo (requiere API key)
- *   GET  /api/flow/session/:sid          → rehidratación (público para módulos)
- *   POST /api/flow/save/:sid             → guarda estado parcial (público)
- *   POST /api/flow/done/:sid?from=N      → avanza al siguiente módulo (público)
+ *   GET  /api/flow/session/:sid          → rehidratación (clave de sesión x-flow-key)
+ *   POST /api/flow/save/:sid             → guarda estado parcial (x-flow-key)
+ *   POST /api/flow/done/:sid?from=N      → avanza al siguiente módulo (x-flow-key)
+ *
+ * La clave (`fk`) la entrega Nexus en las URLs de los módulos y en start/start-from-token; ver
+ * utils/flow-session-key.ts (FLOW_SESSION_KEY_REQUIRED=true la exige; sin ella nunca se devuelven tokens).
  */
 
 import { Router, Request, Response } from 'express';
@@ -21,6 +24,10 @@ import {
 import { apiKeyGuard } from '../../middlewares/apikey.middleware';
 import { verifyTenantToken } from '../../utils/tenant-token';
 import logger from '../../utils/logger';
+import {
+  flowSessionGuard,
+  type FlowRequest,
+} from '../../utils/flow-session-key';
 
 const router = Router();
 
@@ -238,82 +245,107 @@ router.post(
  * Rehidratación del wizard store al cargar un módulo.
  * Público (llamado desde los frontends de módulos).
  */
-router.get('/session/:sid', async (req: Request, res: Response) => {
-  const session = await getSession(req.params.sid);
-  if (!session) {
-    res
-      .status(404)
-      .json({ success: false, message: 'Sesión no encontrada o expirada.' });
-    return;
-  }
-  res.json({ success: true, data: session });
-});
+router.get(
+  '/session/:sid',
+  flowSessionGuard,
+  async (req: FlowRequest, res: Response) => {
+    const session = await getSession(
+      req.params.sid,
+      req.flowKeyVerified === true,
+    );
+    if (!session) {
+      res
+        .status(404)
+        .json({ success: false, message: 'Sesión no encontrada o expirada.' });
+      return;
+    }
+    res.json({ success: true, data: session });
+  },
+);
 
 /**
  * POST /api/flow/save/:sid
  * Guarda estado parcial del wizard (autosave o save manual).
  * Público (llamado desde los frontends de módulos).
  */
-router.post('/save/:sid', async (req: Request, res: Response) => {
-  const patch =
-    req.body && typeof req.body === 'object'
-      ? (req.body as Record<string, unknown>)
-      : {};
-  const result = await saveSession(req.params.sid, patch);
-  if (!result) {
-    res.status(404).json({ success: false, message: 'Sesión no encontrada.' });
-    return;
-  }
-  res.json({ success: true, data: result });
-});
+router.post(
+  '/save/:sid',
+  flowSessionGuard,
+  async (req: Request, res: Response) => {
+    const patch =
+      req.body && typeof req.body === 'object'
+        ? (req.body as Record<string, unknown>)
+        : {};
+    const result = await saveSession(req.params.sid, patch);
+    if (!result) {
+      res
+        .status(404)
+        .json({ success: false, message: 'Sesión no encontrada.' });
+      return;
+    }
+    res.json({ success: true, data: result });
+  },
+);
 
 /**
  * POST /api/flow/done/:sid?from=N
  * Marca el módulo actual (order=N) como completado y retorna la URL del siguiente.
  * Público (llamado desde los frontends de módulos).
  */
-router.post('/done/:sid', async (req: Request, res: Response) => {
-  const fromOrder = Number(req.query.from ?? 0);
-  const patch =
-    req.body && typeof req.body === 'object'
-      ? (req.body as Record<string, unknown>)
-      : {};
-  const result = await advanceSession(req.params.sid, fromOrder, patch);
-  if (!result) {
-    res.status(404).json({ success: false, message: 'Sesión no encontrada.' });
-    return;
-  }
-  res.json({ success: true, data: result });
-});
+router.post(
+  '/done/:sid',
+  flowSessionGuard,
+  async (req: Request, res: Response) => {
+    const fromOrder = Number(req.query.from ?? 0);
+    const patch =
+      req.body && typeof req.body === 'object'
+        ? (req.body as Record<string, unknown>)
+        : {};
+    const result = await advanceSession(req.params.sid, fromOrder, patch);
+    if (!result) {
+      res
+        .status(404)
+        .json({ success: false, message: 'Sesión no encontrada.' });
+      return;
+    }
+    res.json({ success: true, data: result });
+  },
+);
 
 /**
  * POST /api/flow/navigate/:sid?to=N
  * Guarda estado y redirige a un módulo anterior o posterior del flujo.
  * Público (stepper adelante/atrás en los frontends).
  */
-router.post('/navigate/:sid', async (req: Request, res: Response) => {
-  const toOrder = Number(req.query.to ?? 0);
-  if (!toOrder || toOrder < 1) {
-    res.status(400).json({
-      success: false,
-      message: 'Se requiere query to=N (orden del módulo).',
-    });
-    return;
-  }
-  const patch =
-    req.body && typeof req.body === 'object'
-      ? (req.body as Record<string, unknown>)
-      : {};
-  const result = await navigateSession(req.params.sid, toOrder, patch);
-  if (!result) {
-    res.status(404).json({ success: false, message: 'Sesión no encontrada.' });
-    return;
-  }
-  if ('error' in result) {
-    res.status(400).json({ success: false, message: result.error });
-    return;
-  }
-  res.json({ success: true, data: result });
-});
+router.post(
+  '/navigate/:sid',
+  flowSessionGuard,
+  async (req: Request, res: Response) => {
+    const toOrder = Number(req.query.to ?? 0);
+    if (!toOrder || toOrder < 1) {
+      res.status(400).json({
+        success: false,
+        message: 'Se requiere query to=N (orden del módulo).',
+      });
+      return;
+    }
+    const patch =
+      req.body && typeof req.body === 'object'
+        ? (req.body as Record<string, unknown>)
+        : {};
+    const result = await navigateSession(req.params.sid, toOrder, patch);
+    if (!result) {
+      res
+        .status(404)
+        .json({ success: false, message: 'Sesión no encontrada.' });
+      return;
+    }
+    if ('error' in result) {
+      res.status(400).json({ success: false, message: result.error });
+      return;
+    }
+    res.json({ success: true, data: result });
+  },
+);
 
 export default router;

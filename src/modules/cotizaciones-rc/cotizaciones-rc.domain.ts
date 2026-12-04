@@ -426,6 +426,30 @@ export function tokenCoincide(token: string, hash: string): boolean {
  */
 export const CABECERA_FIRMA = 'x-cotizador-firma';
 export const CABECERA_ORIGEN = 'x-cotizador-origen';
+/**
+ * Rutas solo del canal (listado, detalle ?admin=1, PATCH estado, emitir-pendiente): además de la marca de origen
+ * llevan `x-cotizador-ts` (epoch ms) y `x-cotizador-firma` = HMAC-SHA256 hex de textoFirmaRuta() con
+ * COTIZACIONES_RC_SECRET. Sin el secreto (solo lo tiene el servidor del cotizador) la API key no alcanza.
+ */
+export const CABECERA_TS = 'x-cotizador-ts';
+/** Ventana de validez de la firma de ruta (reloj de los dos servidores). */
+export const VENTANA_FIRMA_RUTA_MS = 5 * 60 * 1000;
+
+/** Ruta firmada: desde /api/cotizaciones-rc, sin query ni / final (igual en el proxy y en Nexus aunque haya prefijo). */
+export function rutaFirmada(url: string): string {
+  const sinQuery = String(url ?? '').split('?')[0];
+  const i = sinQuery.indexOf('/api/cotizaciones-rc');
+  return (i >= 0 ? sinQuery.slice(i) : sinQuery).replace(/\/+$/, '');
+}
+
+export const textoFirmaRuta = (
+  origen: string,
+  metodo: string,
+  url: string,
+  ts: string,
+): string =>
+  `${origen}\n${String(metodo).toUpperCase()}\n${rutaFirmada(url)}\n${ts}`;
+
 /** Largo mínimo del secreto compartido: con menos, nexus-api no acepta cotizaciones nuevas. */
 export const MIN_SECRETO = 32;
 
