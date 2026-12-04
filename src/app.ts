@@ -113,6 +113,18 @@ app.post(
     },
   }),
 );
+// Aprobar / rechazar la revisión técnica de una cotización: igual, cuerpo crudo para la firma HMAC del cotizador.
+app.post(
+  /^\/api\/cotizaciones-rc\/[A-Za-z0-9-]+\/revision\/(aprobar|rechazar)\/?$/,
+  apiKeyGuard,
+  express.json({
+    limit: '64kb',
+    verify: (req, _res, buf) => {
+      (req as express.Request & { rawBody?: Buffer }).rawBody =
+        Buffer.from(buf);
+    },
+  }),
+);
 app.use(express.json({ limit: '1mb' }));
 // Sin credenciales en el log: el token del enlace público y ?t= salen enmascarados.
 morgan.token('url', (req) =>
