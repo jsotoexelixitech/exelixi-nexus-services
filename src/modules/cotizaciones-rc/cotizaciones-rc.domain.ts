@@ -15,6 +15,8 @@ import { AppError } from '../../utils/app-error';
 export const DIAS_VIGENCIA = 15;
 export const ESTADOS = [
   'cotizada',
+  'en_revision',
+  'rechazada',
   'pendiente_pago',
   'pagada',
   'emitida',
@@ -83,6 +85,10 @@ export interface CotizacionNueva {
   datos: Obj;
   /** Intermediario que cotizó (SSO de Sys2000); null = cotización web. */
   creador: CreadorCotizacion | null;
+  /** Estado con el que nace: en_revision si la suma supera el umbral de revisión técnica. */
+  estado: 'cotizada' | 'en_revision';
+  /** Registro de la revisión técnica (siempre presente en las cotizaciones nuevas). */
+  revision: RevisionCotizacion;
 }
 
 // ─── Quién cotiza (SSO de Sys2000) ──────────────────────────────────────────
@@ -103,12 +109,11 @@ export interface CreadorCotizacion {
 }
 
 const textoONull = (v: unknown, max: number): string | null =>
-  typeof v === 'string' || typeof v === 'number'
-    ? texto(v, max) || null
-    : null;
+  typeof v === 'string' || typeof v === 'number' ? texto(v, max) || null : null;
 
 const enteroPositivo = (v: unknown): number | null => {
-  const s = typeof v === 'number' ? String(v) : typeof v === 'string' ? v.trim() : '';
+  const s =
+    typeof v === 'number' ? String(v) : typeof v === 'string' ? v.trim() : '';
   return /^\d{1,10}$/.test(s) && Number(s) > 0 ? Number(s) : null;
 };
 
@@ -138,7 +143,11 @@ export function actorDeEmision(creador: unknown): Obj {
   return {
     ...(c.cproductor ? { productor: c.cproductor } : {}),
     ...(c.cusuario
-      ? { cusuario: /^\d{1,10}$/.test(c.cusuario) ? Number(c.cusuario) : c.cusuario }
+      ? {
+          cusuario: /^\d{1,10}$/.test(c.cusuario)
+            ? Number(c.cusuario)
+            : c.cusuario,
+        }
       : {}),
   };
 }
@@ -153,7 +162,11 @@ export interface EmitidaPor {
 export function emitidaPorDe(creador: unknown): EmitidaPor {
   const c = creadorDe(creador);
   return c
-    ? { modo: 'intermediario', nombre: c.nombre ?? c.canal, cproductor: c.cproductor }
+    ? {
+        modo: 'intermediario',
+        nombre: c.nombre ?? c.canal,
+        cproductor: c.cproductor,
+      }
     : { modo: 'web', nombre: null, cproductor: null };
 }
 
@@ -195,6 +208,7 @@ export function validarCotizacionNueva(body: unknown): CotizacionNueva {
     moneda: texto(datos.moneda, 8) || null,
     datos,
     creador: creadorDe(b.creador),
+    ...decidirRevision(datos),
   };
 }
 
@@ -628,6 +642,8 @@ export interface FilaCotizacion {
   correoPoliza: unknown;
   /** Intermediario que cotizó (CreadorCotizacion) o null (web). */
   creador?: unknown;
+  /** Revisión técnica (RevisionCotizacion) o null en las cotizaciones anteriores a la regla. */
+  revision?: unknown;
   expiraEn: Date;
   createdAt: Date;
   updatedAt: Date | null;
@@ -986,6 +1002,7 @@ export function aRespuesta(f: FilaCotizacion, conDatos = true) {
     origen: f.origen,
     // Intermediario que cotizó (SSO de Sys2000) o la web; con la póliza emitida es quien la emitió.
     emitidaPor: emitidaPorDe(f.creador),
+    revision: revisionPublica(f.revision),
     tomador: {
       nombre: f.tomadorNombre,
       documento: f.tomadorDocumento,
@@ -1029,5 +1046,299 @@ export function aRespuesta(f: FilaCotizacion, conDatos = true) {
         ? 'La emisión de la póliza no se completó: tu asesor de seguros la terminará.'
         : 'La póliza está en proceso: el pago quedó registrado y un asesor la completará.'
       : null,
+  };
+}
+
+// ─── Revisión técnica por suma asegurada ────────────────────────────────────
+//
+// Regla (RCG ramo 28, RCP ramo 27, RCE ramo 37):
+//   suma <= REVISION_DESDE            → flujo normal (cotizada).
+//   REVISION_DESDE < suma <= MAXIMA   → nace en_revision: no se paga ni se emite hasta que Técnica la apruebe.
+//   suma > MAXIMA                     → no se cotiza (400).
+// «Suma» de una cotización = `limite` de la alternativa elegida (datos.opcionElegida) o, si no hay elegida, la mayor.
+// `limite` de cada alternativa: RCG = suma asegurada de la opción; RCP/RCE = el mayor límite anual por evento/año
+// póliza entre los productos de la opción (con «Ambas», el de mayor monto; las pólizas no se suman entre sí).
+// Moneda: las cotas están en dólares. USD y EUR se comparan tal cual (no hay tasa del euro); una cotización en Bs. se
+// convierte a dólares con la tasa BCV del día de la cotización (revision.tasa). Si esa tasa no se pudo leer, la
+// cotización en Bs. queda en revisión (nunca se deja pasar por no poder convertir) y no se aplica el tope.
+// Las dos cotas son configurables y las decide el servidor, nunca el navegador.
+
+export const REVISION_DESDE_DEFECTO = 1_000_000;
+export const SUMA_MAXIMA_DEFECTO = 4_000_000;
+
+export interface UmbralesRevision {
+  /** Hasta esta suma (inclusive) no hay revisión. */
+  desde: number;
+  /** Tope: por encima no se cotiza. */
+  maxima: number;
+}
+
+const numeroPositivo = (v: unknown): number | null => {
+  const n = Number(String(v ?? '').trim());
+  return Number.isFinite(n) && n > 0 ? n : null;
+};
+
+/** COTIZACIONES_RC_REVISION_DESDE (1.000.000) y COTIZACIONES_RC_SUMA_MAXIMA (4.000.000); valor inválido = el de siempre. */
+export function umbralesRevision(
+  env: Record<string, string | undefined> = process.env,
+): UmbralesRevision {
+  const desde =
+    numeroPositivo(env.COTIZACIONES_RC_REVISION_DESDE) ??
+    REVISION_DESDE_DEFECTO;
+  const maxima =
+    numeroPositivo(env.COTIZACIONES_RC_SUMA_MAXIMA) ?? SUMA_MAXIMA_DEFECTO;
+  return desde < maxima
+    ? { desde, maxima }
+    : { desde: REVISION_DESDE_DEFECTO, maxima: SUMA_MAXIMA_DEFECTO };
+}
+
+/** Quién resolvió la revisión (hacia afuera solo sale el nombre: ver revisionPublica). */
+export interface ActorRevision {
+  cusuario: string | null;
+  login: string | null;
+  nombre: string | null;
+  crol: string | null;
+}
+
+export interface ResolucionRevision {
+  estado: 'aprobada' | 'rechazada';
+  por: ActorRevision;
+  en: string;
+  /** Obligatorio al rechazar. */
+  motivo: string | null;
+}
+
+export interface RevisionCotizacion {
+  /** true = la suma superó el umbral al guardarla. */
+  requerida: boolean;
+  /** Suma de la cotización, en su moneda. */
+  suma: number;
+  /** Cotizaciones en Bs.: suma en dólares con la tasa BCV del día (null si no se pudo leer). */
+  sumaUsd?: number | null;
+  /** Cotizaciones en Bs.: tasa BCV usada para convertir (null si no se pudo leer). */
+  tasa?: number | null;
+  desde: number;
+  maxima: number;
+  solicitadaEn: string;
+  resolucion?: ResolucionRevision;
+}
+
+/** Suma de la cotización según la regla de arriba. */
+export function sumaDeCotizacion(datos: unknown): number {
+  const alts =
+    esObj(datos) && Array.isArray(datos.alternativas) ? datos.alternativas : [];
+  const limites = alts
+    .filter(esObj)
+    .map((a) => ({ opcion: a.opcion, limite: Number(a.limite) || 0 }));
+  if (!limites.length) return 0;
+  const elegida = esObj(datos) ? datos.opcionElegida : null;
+  const e = limites.find((l) => l.opcion === elegida);
+  return e ? e.limite : Math.max(...limites.map((l) => l.limite));
+}
+
+export const esMonedaBs = (moneda: unknown): boolean => {
+  const m = String(moneda ?? '')
+    .trim()
+    .toUpperCase();
+  return m.startsWith('BS') || m === 'VES';
+};
+
+/** Suma de referencia en dólares: la misma si no es Bs.; en Bs., dividida por la tasa (null sin tasa). */
+const aDolares = (
+  monto: number,
+  moneda: unknown,
+  tasa: number | null | undefined,
+): number | null =>
+  !esMonedaBs(moneda) ? monto : tasa && tasa > 0 ? monto / tasa : null;
+
+/**
+ * Estado inicial y registro de revisión de una cotización nueva. Más del tope: 400. `tasaBs`: tasa BCV del día para
+ * las cotizaciones en Bs. (null = no se pudo leer: queda en revisión).
+ */
+export function decidirRevision(
+  datos: unknown,
+  u: UmbralesRevision = umbralesRevision(),
+  tasaBs: number | null = null,
+  ahora: Date = new Date(),
+): Pick<CotizacionNueva, 'estado' | 'revision'> {
+  const suma = sumaDeCotizacion(datos);
+  const moneda = esObj(datos) ? datos.moneda : null;
+  const bs = esMonedaBs(moneda);
+  const ref = aDolares(suma, moneda, tasaBs);
+  if (ref !== null && ref > u.maxima) {
+    throw new AppError(
+      `La suma asegurada (${suma.toLocaleString('es-VE')}${bs ? ` Bs., unos ${Math.round(ref).toLocaleString('es-VE')} USD` : ''}) supera el máximo que se cotiza (${u.maxima.toLocaleString('es-VE')}).`,
+      400,
+    );
+  }
+  const requerida = ref === null || ref > u.desde;
+  return {
+    estado: requerida ? 'en_revision' : 'cotizada',
+    revision: {
+      requerida,
+      suma,
+      ...(bs
+        ? {
+            sumaUsd: ref === null ? null : Math.round(ref * 100) / 100,
+            tasa: tasaBs && tasaBs > 0 ? tasaBs : null,
+          }
+        : {}),
+      desde: u.desde,
+      maxima: u.maxima,
+      solicitadaEn: ahora.toISOString(),
+    },
+  };
+}
+
+export const MENSAJE_EN_REVISION =
+  'Tu solicitud pasó a revisión técnica de La Mundial; te contactaremos.';
+
+/** La revisión guardada, si tiene la forma esperada. */
+export function revisionDe(v: unknown): RevisionCotizacion | null {
+  if (!esObj(v) || typeof v.requerida !== 'boolean') return null;
+  return v as unknown as RevisionCotizacion;
+}
+
+/**
+ * ¿Se puede pagar o emitir esta opción? Más del tope nunca; más del umbral solo con la revisión aprobada. Las
+ * cotizaciones anteriores a la regla (sin revisión guardada) no se tocan.
+ */
+export function verificarOpcionPagable(
+  alt: Alternativa,
+  revision: unknown,
+  moneda: unknown,
+  u: UmbralesRevision = umbralesRevision(),
+): void {
+  const r = revisionDe(revision);
+  if (!r) return;
+  const ref = aDolares(alt.limite, moneda, r.tasa);
+  if (ref !== null && ref > u.maxima) {
+    throw new AppError(
+      `La opción ${alt.opcion} supera la suma máxima que se cotiza (${u.maxima.toLocaleString('es-VE')}).`,
+      409,
+    );
+  }
+  if ((ref === null || ref > u.desde) && r.resolucion?.estado !== 'aprobada') {
+    throw new AppError(
+      `La opción ${alt.opcion} supera ${u.desde.toLocaleString('es-VE')} y requiere la aprobación del área Técnica de La Mundial.`,
+      409,
+    );
+  }
+}
+
+/** Actor que manda el servidor del cotizador al aprobar o rechazar (va dentro del cuerpo firmado). */
+export function actorRevisionDe(v: unknown): ActorRevision {
+  const o = esObj(v) ? v : {};
+  return {
+    cusuario: textoONull(o.cusuario, 40),
+    login: textoONull(o.login, 80),
+    nombre: textoONull(o.nombre, 150),
+    crol: textoONull(o.crol, 40),
+  };
+}
+
+/** Lo que sale por la API de la revisión: de quien la resolvió, solo el nombre. */
+export function revisionPublica(v: unknown) {
+  const r = revisionDe(v);
+  if (!r) return null;
+  return {
+    requerida: r.requerida,
+    suma: r.suma,
+    sumaUsd: r.sumaUsd ?? null,
+    desde: r.desde,
+    maxima: r.maxima,
+    solicitadaEn: r.solicitadaEn,
+    resolucion: r.resolucion
+      ? {
+          estado: r.resolucion.estado,
+          por: r.resolucion.por?.nombre ?? r.resolucion.por?.login ?? null,
+          en: r.resolucion.en,
+          motivo: r.resolucion.motivo ?? null,
+        }
+      : null,
+  };
+}
+
+/** Correos de aviso a Técnica (COTIZACIONES_RC_REVISION_CORREOS, separados por coma o punto y coma). Vacía = ninguno. */
+export function correosRevision(
+  env: Record<string, string | undefined> = process.env,
+): string[] {
+  const vistos = new Set<string>();
+  for (const c of String(env.COTIZACIONES_RC_REVISION_CORREOS ?? '').split(
+    /[,;\s]+/,
+  )) {
+    const t = c.trim().toLowerCase();
+    if (t && correoValido(t)) vistos.add(t);
+  }
+  return [...vistos];
+}
+
+const nombreProductoDe = (
+  f: Pick<FilaCotizacion, 'producto' | 'datos'>,
+): string =>
+  texto(esObj(f.datos) ? f.datos.nombreProducto : '', 120) ||
+  NOMBRE_PRODUCTO[f.producto] ||
+  'Responsabilidad Civil';
+
+/** Correo (plantilla branded) para Técnica: hay una cotización esperando revisión. */
+export function armarCorreoRevision(
+  f: Pick<
+    FilaCotizacion,
+    'codigo' | 'producto' | 'tomadorNombre' | 'moneda' | 'datos'
+  >,
+  suma: number,
+  to: string,
+): Obj {
+  const producto = nombreProductoDe(f);
+  return {
+    to,
+    template: 'branded',
+    data: {
+      subject: `Cotizador RC | Revisión técnica pendiente ${f.codigo}`,
+      eyebrow: 'Revisión técnica',
+      title: 'Cotización pendiente de revisión técnica',
+      intro:
+        `La cotización ${f.codigo} (${producto}) superó el umbral de revisión y espera la decisión del área Técnica. ` +
+        'Entra al cotizador, módulo Cotizaciones, filtro «En revisión», para aprobarla o rechazarla.',
+      fields: [
+        { label: 'Cotización', value: f.codigo },
+        { label: 'Producto', value: producto },
+        { label: 'Tomador', value: texto(f.tomadorNombre, 200) },
+        {
+          label: 'Suma asegurada',
+          value: `${texto(f.moneda, 8)} ${importe(suma)}`.trim(),
+        },
+      ],
+    },
+  };
+}
+
+/** Correo al tomador: su cotización fue aprobada por Técnica y sigue el flujo normal. */
+export function armarCorreoAprobada(
+  f: Pick<
+    FilaCotizacion,
+    'codigo' | 'producto' | 'tomadorNombre' | 'tomadorCorreo' | 'datos'
+  >,
+): Obj {
+  const nombre = texto(f.tomadorNombre, 120);
+  const producto = nombreProductoDe(f);
+  return {
+    to: String(f.tomadorCorreo ?? '')
+      .trim()
+      .toLowerCase(),
+    ...(nombre ? { toName: nombre } : {}),
+    template: 'branded',
+    data: {
+      subject: `La Mundial de Seguros | Cotización ${f.codigo} aprobada`,
+      eyebrow: 'Cotización',
+      title: 'Tu cotización fue aprobada',
+      intro:
+        `${nombre ? `Estimado(a) ${nombre}:` : 'Estimado(a) cliente:'} el área Técnica de La Mundial aprobó tu cotización ${f.codigo} de ${producto}. ` +
+        'Ya puedes continuar con el pago y la emisión usando el código de la cotización, o comunicarte con tu asesor de seguros.',
+      fields: [
+        { label: 'Cotización', value: f.codigo },
+        { label: 'Producto', value: producto },
+      ],
+    },
   };
 }

@@ -34,7 +34,18 @@ import {
   alternativaDe,
   anexosDeCheckout,
   armarCobro,
+  armarCorreoAprobada,
+  decidirRevision,
+  esMonedaBs,
+  umbralesRevision,
   armarCorreoPoliza,
+  armarCorreoRevision,
+  actorRevisionDe,
+  correosRevision,
+  MENSAJE_EN_REVISION,
+  revisionDe,
+  verificarOpcionPagable,
+  type RevisionCotizacion,
   armarPolizaGuardada,
   canalDe,
   correoPolizaEnviado,
@@ -153,11 +164,153 @@ function codigoValido(v: unknown): string {
 
 export async function crear(body: unknown): Promise<FilaCotizacion> {
   const nueva = validarCotizacionNueva(body);
+  // En Bs. la suma se compara en dólares con la tasa BCV del día; sin tasa la cotización queda en revisión.
+  if (esMonedaBs(nueva.moneda)) {
+    const tasa = await nest
+      .tasaBcv(new Date().toISOString().slice(0, 10))
+      .catch(() => null);
+    Object.assign(
+      nueva,
+      decidirRevision(nueva.datos, umbralesRevision(), tasa),
+    );
+  }
   const fila = await repo.crear(nueva);
   logger.info(
-    `[cotizaciones-rc] creada ${fila.codigo} producto=${fila.producto} origen=${fila.origen} productor=${nueva.creador?.cproductor ?? 'web'} cusuario=${nueva.creador?.cusuario ?? '-'}`,
+    `[cotizaciones-rc] creada ${fila.codigo} producto=${fila.producto} origen=${fila.origen} estado=${fila.estado} productor=${nueva.creador?.cproductor ?? 'web'} cusuario=${nueva.creador?.cusuario ?? '-'}`,
   );
+  if (fila.estado === 'en_revision') void avisarRevisionPendiente(fila);
   return fila;
+}
+
+/** Aviso a Técnica (COTIZACIONES_RC_REVISION_CORREOS): una cotización entró en revisión. Sin lista no envía; nunca rompe el guardado. */
+async function avisarRevisionPendiente(fila: FilaCotizacion): Promise<void> {
+  const para = correosRevision();
+  if (!para.length) {
+    logger.warn(
+      `[cotizaciones-rc] ${fila.codigo} en revisión técnica: COTIZACIONES_RC_REVISION_CORREOS vacía, no se avisó por correo.`,
+    );
+    return;
+  }
+  const suma = revisionDe(fila.revision)?.suma ?? 0;
+  for (const to of para) {
+    try {
+      const r = await nest.enviarCorreo(armarCorreoRevision(fila, suma, to));
+      if (!r.sent) throw new Error(r.error || 'nest-api no envió el correo.');
+    } catch (e) {
+      logger.error(
+        `[cotizaciones-rc] ${fila.codigo}: aviso de revisión a ${to} falló: ${e instanceof Error ? e.message : String(e)}`,
+      );
+    }
+  }
+}
+
+/** 409 si la cotización espera o no pasó la revisión técnica: no se paga ni se emite. */
+function exigirRevisada(fila: Pick<FilaCotizacion, 'codigo' | 'estado'>): void {
+  if (fila.estado === 'en_revision') {
+    throw new AppError(
+      `La cotización ${fila.codigo} está en revisión técnica: no se puede pagar ni emitir hasta que el área Técnica la apruebe. ${MENSAJE_EN_REVISION}`,
+      409,
+    );
+  }
+  if (fila.estado === 'rechazada') {
+    throw new AppError(
+      `La cotización ${fila.codigo} fue rechazada por el área Técnica: no se puede pagar ni emitir.`,
+      409,
+    );
+  }
+}
+
+const MAX_MOTIVO = 500;
+
+/**
+ * Técnica aprueba: en_revision → cotizada (vigencia de 15 días desde la aprobación) y el tomador recibe el aviso por
+ * correo si tiene uno válido. La ruta exige origen admin y firma del cotizador; el servidor del cotizador decide quién
+ * es Técnica y manda el actor dentro del cuerpo firmado.
+ */
+export async function aprobarRevision(
+  codigoRaw: unknown,
+  body: unknown,
+): Promise<FilaCotizacion> {
+  return resolverRevision(codigoRaw, body, 'aprobada');
+}
+
+/** Técnica rechaza: en_revision → rechazada, con motivo obligatorio. */
+export async function rechazarRevision(
+  codigoRaw: unknown,
+  body: unknown,
+): Promise<FilaCotizacion> {
+  return resolverRevision(codigoRaw, body, 'rechazada');
+}
+
+async function resolverRevision(
+  codigoRaw: unknown,
+  body: unknown,
+  decision: 'aprobada' | 'rechazada',
+): Promise<FilaCotizacion> {
+  const fila = await obtener(codigoRaw, true);
+  const b = esObj(body) ? body : {};
+  const motivo = String(b.motivo ?? '')
+    .trim()
+    .slice(0, MAX_MOTIVO);
+  if (decision === 'rechazada' && !motivo)
+    throw new AppError('El motivo del rechazo es obligatorio.', 400);
+  const actor = actorRevisionDe(b.actor);
+  if (!actor.cusuario && !actor.login && !actor.nombre)
+    throw new AppError(
+      'Falta quién resuelve la revisión (actor): lo manda el servidor del cotizador.',
+      400,
+    );
+  if (fila.estado !== 'en_revision') {
+    throw new AppError(
+      `La cotización ${fila.codigo} no está en revisión técnica (${fila.estado}).`,
+      409,
+    );
+  }
+  const previa = revisionDe(fila.revision);
+  const revision: RevisionCotizacion = {
+    requerida: true,
+    suma: previa?.suma ?? 0,
+    ...(previa?.sumaUsd !== undefined ? { sumaUsd: previa.sumaUsd } : {}),
+    ...(previa?.tasa !== undefined ? { tasa: previa.tasa } : {}),
+    desde: previa?.desde ?? 0,
+    maxima: previa?.maxima ?? 0,
+    solicitadaEn: previa?.solicitadaEn ?? fila.createdAt.toISOString(),
+    resolucion: {
+      estado: decision,
+      por: actor,
+      en: new Date().toISOString(),
+      motivo: motivo || null,
+    },
+  };
+  const ok = await repo.resolverRevision(
+    fila.codigo,
+    decision === 'aprobada' ? 'cotizada' : 'rechazada',
+    revision,
+  );
+  if (!ok)
+    throw new AppError(
+      `La cotización ${fila.codigo} ya no está en revisión técnica.`,
+      409,
+    );
+  logger.info(
+    `[cotizaciones-rc] ${fila.codigo} revisión técnica ${decision} por ${actor.login ?? actor.cusuario ?? actor.nombre}`,
+  );
+  const nueva = await obtener(fila.codigo, true);
+  if (decision === 'aprobada') void avisarAprobada(nueva);
+  return nueva;
+}
+
+/** Correo al tomador al aprobarse su cotización; si no hay correo válido o falla, solo queda en el log. */
+async function avisarAprobada(fila: FilaCotizacion): Promise<void> {
+  if (!correoValido(fila.tomadorCorreo)) return;
+  try {
+    const r = await nest.enviarCorreo(armarCorreoAprobada(fila));
+    if (!r.sent) throw new Error(r.error || 'nest-api no envió el correo.');
+  } catch (e) {
+    logger.error(
+      `[cotizaciones-rc] ${fila.codigo}: correo de aprobación falló: ${e instanceof Error ? e.message : String(e)}`,
+    );
+  }
 }
 
 /**
@@ -222,6 +375,7 @@ export async function registrarEmisionPendiente(
   body: unknown,
 ): Promise<FilaCotizacion> {
   const fila = await obtener(codigoRaw);
+  exigirRevisada(fila);
   const b = esObj(body) ? body : {};
   if (b.estado !== 'emitida') {
     throw new AppError(
@@ -293,6 +447,7 @@ export async function crearCheckout(codigoRaw: unknown, body: unknown) {
   const fila = await obtener(codigoRaw);
   if (vencida(fila))
     throw new AppError(`La cotización ${fila.codigo} venció (15 días).`, 410);
+  exigirRevisada(fila);
   if (fila.estado === 'pagada' || fila.estado === 'emitida') {
     throw new AppError(
       `La cotización ${fila.codigo} ya está ${fila.estado}.`,
@@ -307,6 +462,7 @@ export async function crearCheckout(codigoRaw: unknown, body: unknown) {
   }
   const b = esObj(body) ? body : {};
   const alt = alternativaDe(fila.datos, b.opcion);
+  verificarOpcionPagable(alt, fila.revision, fila.moneda);
   const emisiones = emisionesDeOpcion(fila.datos, alt);
   const moneda = monedaDeCobro(fila.moneda);
   const hoy = new Date().toISOString().slice(0, 10);
@@ -981,6 +1137,7 @@ export async function emitirPendiente(
   body: unknown,
 ): Promise<FilaCotizacion> {
   const fila = await obtener(codigoRaw, true);
+  exigirRevisada(fila);
   if (pagadoDe(fila) || fila.estado === 'pagada' || fila.estado === 'emitida') {
     throw new AppError(
       `La cotización ${fila.codigo} ya está ${fila.estado === 'emitida' ? 'emitida' : 'pagada'}.`,
@@ -992,6 +1149,7 @@ export async function emitirPendiente(
     throw new AppError(`La cotización ${fila.codigo} venció (15 días).`, 410);
   const b = esObj(body) ? body : {};
   const alt = alternativaDe(fila.datos, b.opcion);
+  verificarOpcionPagable(alt, fila.revision, fila.moneda);
   emisionesDeOpcion(fila.datos, alt);
   const previa = canalDe(fila.pago);
   if (aMedias && previa && previa.opcion !== alt.opcion) {
