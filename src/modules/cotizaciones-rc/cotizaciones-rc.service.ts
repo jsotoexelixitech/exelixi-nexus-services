@@ -78,6 +78,9 @@ import {
   type Opcion,
   type PagoConfirmado,
   type PolizaCotizacion,
+  VENTANA_FIRMA_RUTA_MS,
+  rutaFirmada,
+  textoFirmaRuta,
 } from './cotizaciones-rc.domain';
 
 type Obj = Record<string, unknown>;
@@ -131,6 +134,35 @@ export function verificarFirmaCotizador(
     throw new AppError('Firma del cotizador inválida.', 403);
   }
   return origen;
+}
+
+/**
+ * Rutas solo del canal: marca de origen admin + firma HMAC de origen, método, ruta y timestamp (ventana corta) con
+ * el secreto compartido. La API key global sola no basta: el secreto solo lo tiene el servidor del cotizador.
+ */
+export function verificarFirmaRutaCanal(
+  origen: unknown,
+  metodo: string,
+  url: string,
+  ts: unknown,
+  firma: unknown,
+  ahora = Date.now(),
+): void {
+  const secreto = secretoCotizador();
+  const t = String(ts ?? '').trim();
+  const enVentana =
+    /^\d{10,16}$/.test(t) &&
+    Math.abs(ahora - Number(t)) <= VENTANA_FIRMA_RUTA_MS;
+  if (
+    origen !== 'admin' ||
+    !enVentana ||
+    !firmaValida(secreto, textoFirmaRuta('admin', metodo, url, t), firma)
+  ) {
+    logger.warn(
+      `[cotizaciones-rc] ruta del canal rechazada: ${metodo} ${rutaFirmada(url)} firma ${firma ? (enVentana ? 'inválida' : 'fuera de ventana') : 'ausente'}`,
+    );
+    throw new AppError('Firma del cotizador inválida.', 403);
+  }
 }
 
 function configCheckout() {

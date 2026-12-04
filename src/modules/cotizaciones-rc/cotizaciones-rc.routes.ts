@@ -6,6 +6,9 @@
  *                                                        x-cotizador-origen + x-cotizador-firma: HMAC-SHA256 hex del
  *                                                        cuerpo crudo con COTIZACIONES_RC_SECRET). El JSON queda congelado.
  *   GET   /api/cotizaciones-rc                         → búsqueda del admin: vigentes, vencidas o todo el historial (x-api-key)
+ *
+ *   Rutas del canal (listado, ?admin=1, PATCH estado, emitir-pendiente): x-cotizador-origen: admin + x-cotizador-ts +
+ *   x-cotizador-firma (HMAC de origen, método, ruta y timestamp con COTIZACIONES_RC_SECRET; ventana de 5 min).
  *   GET   /api/cotizaciones-rc/:codigo                 → trae una cotización; 404 no existe, 410 vencida; ?admin=1 también vencidas
  *   PATCH /api/cotizaciones-rc/:codigo/estado          → canal (solo x-cotizador-origen: admin): registra la emisión con
  *                                                        recibo pendiente (x-api-key)
@@ -29,6 +32,7 @@ import logger from '../../utils/logger';
 import {
   CABECERA_FIRMA,
   CABECERA_ORIGEN,
+  CABECERA_TS,
   aRespuesta,
 } from './cotizaciones-rc.domain';
 import * as svc from './cotizaciones-rc.service';
@@ -97,12 +101,27 @@ function soloCanal(req: Request, mensaje: string): void {
     throw new AppError(mensaje, 403);
 }
 
+/** Canal + firma de ruta (x-cotizador-ts + x-cotizador-firma): la API key sola no da acceso de admin. */
+function soloCanalFirmado(req: Request, mensaje: string): void {
+  soloCanal(req, mensaje);
+  svc.verificarFirmaRutaCanal(
+    req.headers[CABECERA_ORIGEN],
+    req.method,
+    req.originalUrl,
+    req.headers[CABECERA_TS],
+    req.headers[CABECERA_FIRMA],
+  );
+}
+
 router.get('/', async (req: Request, res: Response) => {
+  soloCanalFirmado(req, 'El listado de cotizaciones es solo del canal.');
   const filas = await svc.listar(req.query as Record<string, unknown>);
   res.json({ success: true, data: filas.map((f) => aRespuesta(f, false)) });
 });
 
 router.get('/:codigo', async (req: Request, res: Response) => {
+  if (req.query.admin === '1')
+    soloCanalFirmado(req, 'El detalle del historial es solo del canal.');
   // ?admin=1 (detalle del historial): el proxy del cotizador no lo deja pasar por el link del cliente.
   res.json({
     success: true,
@@ -113,7 +132,7 @@ router.get('/:codigo', async (req: Request, res: Response) => {
 });
 
 router.patch('/:codigo/estado', async (req: Request, res: Response) => {
-  soloCanal(
+  soloCanalFirmado(
     req,
     'Registrar la emisión con recibo pendiente es solo del canal.',
   );
@@ -137,7 +156,7 @@ router.post('/:codigo/checkout', async (req: Request, res: Response) => {
 router.post(
   '/:codigo/emitir-pendiente',
   async (req: Request, res: Response) => {
-    soloCanal(
+    soloCanalFirmado(
       req,
       'Emitir como pendiente es solo del canal: el cliente siempre paga su póliza.',
     );
