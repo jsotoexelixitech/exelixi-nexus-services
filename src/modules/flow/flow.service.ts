@@ -7,6 +7,11 @@
  */
 
 import prisma from '../../config/prisma';
+import {
+  flowSessionKey,
+  flowSidQuery,
+  redactFlowData,
+} from '../../utils/flow-session-key';
 import logger from '../../utils/logger';
 import {
   appendExelixiFlowToUrl,
@@ -401,7 +406,7 @@ async function buildFreshSlotUrl(
   });
   const catalogFlow = Boolean(sessionData.exelixiCatalogFlow);
   return appendExelixiFlowToUrl(
-    appendProductToUrl(`${withToken}&sid=${sid}`, product),
+    appendProductToUrl(`${withToken}${flowSidQuery(sid)}`, product),
     catalogFlow,
     product === 'rcv' ? undefined : product,
   );
@@ -417,7 +422,7 @@ function touchFlowMeta(s: FlowSession): void {
   } satisfies FlowMeta;
 }
 
-function formatSessionResponse(s: FlowSession) {
+function formatSessionResponse(s: FlowSession, conTokens = false) {
   const cur = s.slots.find((sl) => sl.order === s.current) ?? null;
   return {
     sid: s.sid,
@@ -427,7 +432,8 @@ function formatSessionResponse(s: FlowSession) {
       ? { order: cur.order, submoduloId: cur.submoduloId, nombre: cur.nombre }
       : null,
     history: s.history,
-    data: s.data,
+    // Sin prueba de pertenencia (x-flow-key) la respuesta nunca lleva tokens.
+    data: conTokens ? s.data : redactFlowData(s.data),
     totalActive: s.slots.length,
   };
 }
@@ -565,6 +571,7 @@ export async function startFlowFromToken(
   | { standalone: true; checkoutMode: true; totalActive: number }
   | {
       sid: string;
+      flowKey: string;
       firstUrl: string;
       totalActive: number;
       alreadyChained: boolean;
@@ -684,6 +691,7 @@ async function startFlowAtSlot(
   origen: string,
 ): Promise<{
   sid: string;
+  flowKey: string;
   firstUrl: string;
   totalActive: number;
   alreadyChained: boolean;
@@ -725,7 +733,11 @@ async function startFlowAtSlot(
 
   return {
     sid,
-    firstUrl: appendProductToUrl(`${start.accessUrl}&sid=${sid}`, flowProduct),
+    flowKey: flowSessionKey(sid),
+    firstUrl: appendProductToUrl(
+      `${start.accessUrl}${flowSidQuery(sid)}`,
+      flowProduct,
+    ),
     totalActive: slots.length,
     alreadyChained: true,
   };
@@ -768,7 +780,8 @@ export async function startFlow(empresaId: number, moduloGroupId: number) {
   const first = slots[0];
   return {
     sid,
-    firstUrl: `${first.accessUrl}&sid=${sid}`,
+    flowKey: flowSessionKey(sid),
+    firstUrl: `${first.accessUrl}${flowSidQuery(sid)}`,
     firstModule: {
       order: first.order,
       submoduloId: first.submoduloId,
@@ -873,7 +886,7 @@ export async function startCheckoutLink(
   );
 
   const base = appendProductToUrl(
-    `${pagosSlot.accessUrl}&sid=${sid}`,
+    `${pagosSlot.accessUrl}${flowSidQuery(sid)}`,
     productHint,
   );
   const checkoutUrl = base.includes('wizardStep=')
@@ -887,10 +900,10 @@ export async function startCheckoutLink(
   };
 }
 
-export async function getSession(sid: string) {
+export async function getSession(sid: string, conTokens = false) {
   const s = await loadSession(sid);
   if (!s) return null;
-  return formatSessionResponse(s);
+  return formatSessionResponse(s, conTokens);
 }
 
 export async function saveSession(sid: string, patch: Record<string, unknown>) {
