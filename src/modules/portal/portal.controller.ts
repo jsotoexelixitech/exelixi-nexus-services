@@ -9,7 +9,11 @@ import { getErrorMessage } from '../../utils/error-handler';
 import { loginPortalSis2000 } from './portal-sis2000-login.service';
 import { startPortalSsoSession } from './portal-sso-session.service';
 import { crearPaseDemo } from './portal-demo.service';
-import { crearEntradaColectivoDemo } from './colectivo-demo.service';
+import {
+  COOKIE_VISITANTE_COLECTIVO,
+  COOKIE_VISITANTE_MAX_AGE_MS,
+  crearEntradaColectivoDemo,
+} from './colectivo-demo.service';
 
 function portalErrorStatus(error: unknown): number {
   if (error instanceof AppError) return error.statusCode;
@@ -101,9 +105,20 @@ export class PortalController {
     res.set('Cache-Control', 'no-store');
     res.set('Referrer-Policy', 'no-referrer');
     try {
-      const entrada = await crearEntradaColectivoDemo();
+      const entrada = await crearEntradaColectivoDemo(
+        req.cookies?.[COOKIE_VISITANTE_COLECTIVO],
+      );
+      if (entrada.visitante) {
+        // Sin path: el navegador usa la ruta pública (/nexus-api/...), que el proxy reescribe.
+        res.cookie(COOKIE_VISITANTE_COLECTIVO, entrada.visitante.id, {
+          httpOnly: true,
+          secure: req.secure || req.get('x-forwarded-proto') === 'https',
+          sameSite: 'lax',
+          maxAge: COOKIE_VISITANTE_MAX_AGE_MS,
+        });
+      }
       logger.info(
-        `[colectivo-demo] ticket entregado empresa=${entrada.cempresa} productor=${entrada.cproductor} ip=${req.ip ?? ''}`,
+        `[colectivo-demo] ticket entregado empresa=${entrada.cempresa} productor=${entrada.cproductor}${entrada.visitante?.nuevo ? ' (visitante nuevo)' : ''} ip=${req.ip ?? ''}`,
       );
       res.redirect(302, entrada.redirectUrl);
     } catch (error: unknown) {
