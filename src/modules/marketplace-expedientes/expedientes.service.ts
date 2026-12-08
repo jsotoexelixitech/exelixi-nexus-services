@@ -4,6 +4,7 @@
  */
 import type {
   MktExpediente,
+  MktExpedienteEnlace,
   MktExpedienteExclusion,
   MktExpedienteRequisito,
   Prisma,
@@ -68,12 +69,21 @@ import {
   valorActor,
 } from './expedientes.domain';
 import {
+  esperaIaCargaMs,
   expedientesEnabled,
   linkDias,
   ocrInternalConfig,
   ocrTimeoutMs,
   publicBaseUrl,
+  sesionPublicaMinutos,
 } from './expedientes.env';
+import {
+  crearSesion,
+  ErrorAcceso,
+  esSesion,
+  leerSesion,
+  MENSAJE_SESION_VENCIDA,
+} from './expedientes.sesion';
 import {
   analizarEnOcr,
   ArchivoCargado,
@@ -2288,8 +2298,23 @@ export class ExpedientesService {
     file: ArchivoCargado;
     origen: 'vendedor' | 'publico';
     actor: string;
+    /**
+     * 8-dic (carga pública): el OCR solo guarda el archivo y la lectura con IA va aparte. La
+     * respuesta la espera hasta esperaIaCargaMs(); si no terminó, vuelve «recibido, en revisión»
+     * y la lectura sigue en segundo plano (el aviso al cliente sale al terminar). Antes la página
+     * esperaba la lectura entera (hasta minutos) y el navegador cortaba con «sin conexión»
+     * aunque el documento sí llegaba.
+     */
+    analizarDespues?: boolean;
   }) {
-    const { expedientes, tipo, file, origen, actor } = params;
+    const {
+      expedientes,
+      tipo,
+      file,
+      origen,
+      actor,
+      analizarDespues = false,
+    } = params;
     if (!expedientes.length)
       throw new AppError('No hay pólizas para este documento.', 409);
     const config = await this.getConfig();
@@ -2305,21 +2330,23 @@ export class ExpedientesService {
       .then((emp) => emp?.nombre ?? null)
       .catch(() => null);
     try {
+      const enviar = () =>
+        enviarDocumentoAlOcr({
+          file,
+          tipo,
+          cnpoliza: principal.cnpoliza,
+          cnrecibo: principal.cnrecibo,
+          documento: principal.aseguradoDocumento,
+          empresaId: principal.empresaId,
+          empresaNombre,
+          aceptaRif: aceptaRifEn(principal.producto, tipo),
+          soloGuardar: analizarDespues,
+        });
       // La lectura OCR cuenta en el tope de análisis simultáneos; la carga va primero en la cola.
-      ocrRes = await colaIa.ejecutar(
-        () =>
-          enviarDocumentoAlOcr({
-            file,
-            tipo,
-            cnpoliza: principal.cnpoliza,
-            cnrecibo: principal.cnrecibo,
-            documento: principal.aseguradoDocumento,
-            empresaId: principal.empresaId,
-            empresaNombre,
-            aceptaRif: aceptaRifEn(principal.producto, tipo),
-          }),
-        true,
-      );
+      // Solo guardar no usa IA: no hace fila detrás de las lecturas en curso.
+      ocrRes = analizarDespues
+        ? await enviar()
+        : await colaIa.ejecutar(enviar, true);
     } catch (err) {
       if (err instanceof OcrNoConfiguradoError) {
         ocrDisponible = false;
@@ -2353,8 +2380,18 @@ export class ExpedientesService {
       estado: string;
       motivo: string | null;
       diagnostico: Diagnostico | null;
+      /** La lectura con IA sigue en segundo plano (carga pública). */
+      enRevision?: boolean;
     }[] = [];
     const ref = ocrRes?.ref ?? null;
+    // Un OCR anterior ignora soloGuardar y devuelve la lectura: se usa como siempre.
+    const leerDespues =
+      analizarDespues &&
+      ocrDisponible &&
+      !!ref &&
+      !ocrRes?.ocr &&
+      this.iaActiva(config);
+    const porLeer: number[] = [];
     for (const exp of expedientes) {
       await this.asegurarRequisitos(exp, config);
       const r = await prisma.mktExpedienteRequisito.findUnique({
@@ -2398,6 +2435,20 @@ export class ExpedientesService {
       let motivo: string | null = null;
       let diagnostico: Diagnostico | null = null;
       let completadoAhora = false;
+      if (leerDespues) {
+        // Se lee después (analizarCargaGuardada): el aviso al cliente sale cuando termina.
+        await this.recalcularEstado(exp.id, config);
+        porLeer.push(exp.id);
+        resultados.push({
+          expedienteId: exp.id,
+          tipo,
+          estado,
+          motivo,
+          diagnostico,
+          enRevision: true,
+        });
+        continue;
+      }
       if (ocrDisponible && ref && this.iaActiva(config)) {
         // La lectura ya la hizo la carga: se compara contra la póliza sin otra llamada al OCR.
         const ctx = await this.contextoDe(exp);
@@ -2445,7 +2496,98 @@ export class ExpedientesService {
         else void this.notificarEvento(actualizado, 'recibido', { tipo });
       }
     }
+
+    if (porLeer.length) {
+      // Todas las lecturas arrancan ya; la respuesta espera como mucho esperaIaCargaMs().
+      const lecturas = porLeer.map((id) =>
+        this.analizarCargaGuardada(id, tipo, config),
+      );
+      const espera = esperaIaCargaMs();
+      const EN_REVISION = Symbol('en_revision');
+      let reloj: NodeJS.Timeout | undefined;
+      const tope = new Promise<typeof EN_REVISION>((resolve) => {
+        reloj = setTimeout(() => resolve(EN_REVISION), espera);
+        reloj.unref?.();
+      });
+      // 0 = nunca espera: responde ya «en revisión».
+      const listos =
+        espera > 0
+          ? await Promise.all(lecturas.map((l) => Promise.race([l, tope])))
+          : lecturas.map(() => EN_REVISION);
+      if (reloj) clearTimeout(reloj);
+      listos.forEach((res, i) => {
+        const fila = resultados.find((r) => r.expedienteId === porLeer[i]);
+        if (!fila || !res || typeof res === 'symbol') return;
+        fila.estado = res.estado;
+        fila.motivo = res.motivo;
+        fila.diagnostico = res.diagnostico;
+        fila.enRevision = false;
+      });
+    }
     return resultados;
+  }
+
+  /**
+   * 8-dic: lectura con IA de un documento de la carga pública que ya quedó guardado. Corre aparte
+   * de la respuesta (cuenta en el tope de la cola de IA y en esperarAnalisisPendientes) y, al
+   * terminar, avisa al cliente igual que la carga: completo, observado (con enlace nuevo) o
+   * recibido. Si Nexus se reinicia antes, la revisión diaria lo lee igual (motivo «nuevo»).
+   */
+  private analizarCargaGuardada(
+    expedienteId: number,
+    tipo: string,
+    config: ExpedientesConfig,
+  ): Promise<{
+    estado: string;
+    motivo: string | null;
+    diagnostico: Diagnostico | null;
+  } | null> {
+    const trabajo = (async () => {
+      const exp = await prisma.mktExpediente.findUnique({
+        where: { id: expedienteId },
+      });
+      const r = await prisma.mktExpedienteRequisito.findUnique({
+        where: { expedienteId_tipo: { expedienteId, tipo } },
+      });
+      if (!exp || !r || r.estado !== 'recibido' || !r.ref) return null;
+      const ctx = await this.contextoDe(exp);
+      const res = await this.analizarRequisito(exp, r, 'nuevo', ctx, config);
+      const actualizado = await prisma.mktExpediente.findUnique({
+        where: { id: expedienteId },
+      });
+      if (actualizado) {
+        if (res?.completadoAhora)
+          void this.notificarEvento(actualizado, 'completo');
+        else if (res?.estado === 'observado')
+          void this.notificarEvento(actualizado, 'observado', {
+            tipo,
+            // Al asegurado nunca el resumen de la IA (trae datos de la póliza).
+            motivo: res.diagnostico
+              ? motivoParaAsegurado(res.diagnostico)
+              : (res.motivo ?? ''),
+          });
+        else void this.notificarEvento(actualizado, 'recibido', { tipo });
+      }
+      return res
+        ? {
+            estado: res.estado,
+            motivo: res.motivo,
+            diagnostico: res.diagnostico,
+          }
+        : null;
+    })().catch((err: unknown) => {
+      logger.warn(
+        `[expedientes] lectura de la carga pública del expediente ${expedienteId} falló: ${
+          err instanceof Error ? err.message : 'error'
+        }`,
+      );
+      return null;
+    });
+    const seguimiento: Promise<unknown> = trabajo.finally(() => {
+      this.pendientesIa.delete(seguimiento);
+    });
+    this.pendientesIa.add(seguimiento);
+    return trabajo;
   }
 
   // ─── Validación automática con IA ───────────────────────────────────────
@@ -3249,29 +3391,84 @@ export class ExpedientesService {
     };
   }
 
+  /**
+   * Enlace `carga_documental` vigente o error con `code` para el portal. Lo usan el link y la
+   * sesión corta: revocar, consumir o vencer el link corta también las sesiones abiertas.
+   */
+  private enlaceVigente(
+    enlace: MktExpedienteEnlace | null,
+  ): MktExpedienteEnlace {
+    if (!enlace || enlace.proposito !== 'carga_documental') {
+      throw new ErrorAcceso('Enlace no válido.', 404, 'enlace_invalido');
+    }
+    if (enlace.revocadoEn)
+      throw new ErrorAcceso(
+        'Este enlace ya no es válido.',
+        410,
+        'enlace_revocado',
+      );
+    if (enlace.usadoEn)
+      throw new ErrorAcceso(
+        'Este enlace ya fue utilizado. Ya recibimos tus documentos.',
+        410,
+        'enlace_usado',
+      );
+    if (enlace.expiraEn.getTime() <= Date.now())
+      throw new ErrorAcceso(
+        'Este enlace venció. Revisa el correo más reciente.',
+        410,
+        'enlace_vencido',
+      );
+    return enlace;
+  }
+
   /** Token → enlace vigente y expedientes del MISMO asegurado. */
   async resolverEnlace(token: string) {
     if (!formatoTokenValido(token)) {
-      throw new AppError('Enlace no válido.', 404);
+      throw new ErrorAcceso('Enlace no válido.', 404, 'enlace_invalido');
     }
-    const enlace = await prisma.mktExpedienteEnlace.findUnique({
-      where: { tokenHash: hashToken(token) },
+    const enlace = this.enlaceVigente(
+      await prisma.mktExpedienteEnlace.findUnique({
+        where: { tokenHash: hashToken(token) },
+      }),
+    );
+    return { enlace, expedientes: await this.expedientesDelEnlace(enlace) };
+  }
+
+  /**
+   * 8-dic: credencial de la página pública = sesión corta (lo normal) o el token del link (portal
+   * anterior). La sesión vencida o con firma inválida pide volver a abrir el link.
+   */
+  async resolverAcceso(credencial: string) {
+    if (!esSesion(credencial)) {
+      return { ...(await this.resolverEnlace(credencial)), sesionExpiraEn: null };
+    }
+    const s = leerSesion(credencial);
+    if (!s.ok) throw new ErrorAcceso(MENSAJE_SESION_VENCIDA, 401, 'sesion_vencida');
+    const enlace = this.enlaceVigente(
+      await prisma.mktExpedienteEnlace.findUnique({
+        where: { id: s.enlaceId },
+      }),
+    );
+    return {
+      enlace,
+      expedientes: await this.expedientesDelEnlace(enlace),
+      sesionExpiraEn: s.expiraEn,
+    };
+  }
+
+  /** 8-dic: link vigente → sesión corta para la página (EXPEDIENTES_SESION_MINUTOS). */
+  async abrirSesion(token: string) {
+    const { enlace } = await this.resolverEnlace(token);
+    const sesion = crearSesion(enlace.id, enlace.expiraEn, sesionPublicaMinutos());
+    await prisma.mktExpedienteEnlace.update({
+      where: { id: enlace.id },
+      data: { ultimoAccesoEn: new Date() },
     });
-    if (!enlace || enlace.proposito !== 'carga_documental') {
-      throw new AppError('Enlace no válido.', 404);
-    }
-    if (enlace.revocadoEn)
-      throw new AppError('Este enlace ya no es válido.', 410);
-    if (enlace.usadoEn)
-      throw new AppError(
-        'Este enlace ya fue utilizado. Ya recibimos tus documentos.',
-        410,
-      );
-    if (enlace.expiraEn.getTime() <= Date.now())
-      throw new AppError(
-        'Este enlace venció. Revisa el correo más reciente.',
-        410,
-      );
+    return sesion;
+  }
+
+  private async expedientesDelEnlace(enlace: MktExpedienteEnlace) {
     const ids = (
       Array.isArray(enlace.expedienteIds) ? enlace.expedienteIds : []
     )
@@ -3285,12 +3482,13 @@ export class ExpedientesService {
         (e) => !enlace.aseguradoKey || e.aseguradoKey === enlace.aseguradoKey,
       )
       .sort((a, b) => ids.indexOf(a.id) - ids.indexOf(b.id));
-    return { enlace, expedientes: propios };
+    return propios;
   }
 
   async vistaPublica(token: string) {
     const config = await this.getConfig();
-    const { enlace, expedientes } = await this.resolverEnlace(token);
+    const { enlace, expedientes, sesionExpiraEn } =
+      await this.resolverAcceso(token);
     await prisma.mktExpedienteEnlace.update({
       where: { id: enlace.id },
       data: { ultimoAccesoEn: new Date(), accesos: { increment: 1 } },
@@ -3361,6 +3559,7 @@ export class ExpedientesService {
         .map((r) => r.tipo),
       polizas,
       expiraEn: enlace.expiraEn,
+      sesionExpiraEn,
     };
   }
 
@@ -3371,7 +3570,7 @@ export class ExpedientesService {
     file: ArchivoCargado,
   ) {
     const config = await this.getConfig();
-    const { enlace, expedientes } = await this.resolverEnlace(token);
+    const { enlace, expedientes } = await this.resolverAcceso(token);
     const reqs = await this.requisitosDe(expedientes.map((e) => e.id));
     // v12: el sobrescrito también se puede cargar de nuevo (sin fila, el condicional no aplica).
     const pendienteEn = (e: Exp) => {
@@ -3403,6 +3602,7 @@ export class ExpedientesService {
       file,
       origen: 'publico',
       actor: 'asegurado',
+      analizarDespues: true,
     });
 
     // Enlace consumido cuando ya no queda nada pendiente.
@@ -3441,6 +3641,8 @@ export class ExpedientesService {
           ? { resultado: resultados[0].diagnostico.resultado }
           : null,
       enlaceConsumido: !quedan,
+      // La IA lo revisa después; si sale observado, el cliente recibe un correo con enlace nuevo.
+      enRevision: resultados.some((r) => r.enRevision === true),
     };
   }
 

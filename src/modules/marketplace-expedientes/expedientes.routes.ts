@@ -18,6 +18,7 @@ import { ZodError } from 'zod';
 import { authenticate, AuthRequest } from '../../middlewares/auth.middleware';
 import { requirePortalAdmin } from '../portal/portal-admin.middleware';
 import { AppError } from '../../utils/app-error';
+import { ErrorAcceso } from './expedientes.sesion';
 import logger from '../../utils/logger';
 import {
   expedientesAccesoLibre,
@@ -106,11 +107,14 @@ function fail(
   status: number,
   message: string,
   details?: unknown,
+  code?: string,
 ) {
   res.status(status).json({
     status: 'error',
     success: false,
     message,
+    // 8-dic: código estable para la página pública (enlace_usado, sesion_vencida…).
+    ...(code ? { code } : {}),
     ...(details ? { details } : {}),
   });
 }
@@ -120,6 +124,8 @@ export function h(fn: Handler) {
     try {
       await fn(req as AuthRequest, res);
     } catch (err) {
+      if (err instanceof ErrorAcceso)
+        return fail(res, err.statusCode, err.message, undefined, err.code);
       if (err instanceof AppError)
         return fail(res, err.statusCode, err.message);
       if (err instanceof ZodError) {
@@ -885,6 +891,19 @@ router.post(
   }),
 );
 
+/**
+ * 8-dic: el link del correo (o el de verificar-codigo) → sesión corta para la página. La página
+ * guarda solo la sesión y quita el token de la barra de direcciones.
+ */
+router.post(
+  '/publico/sesion',
+  publicoLimiter,
+  h(async (req, res) => {
+    const token = String((req.body ?? {}).token ?? '').trim();
+    return ok(res, await svc.abrirSesion(token));
+  }),
+);
+
 /** Solo nombre, póliza enmascarada y requisitos pendientes/recibidos. */
 router.get(
   '/publico/:token',
@@ -899,8 +918,8 @@ router.post(
   publicoCargaLimiter,
   h(async (req, res) => {
     const token = String(req.params.token);
-    // Enlace inválido/vencido/usado se rechaza antes de leer el archivo.
-    await svc.resolverEnlace(token);
+    // Sesión o enlace inválido/vencido/usado se rechaza antes de leer el archivo.
+    await svc.resolverAcceso(token);
     const { file, fields } = await leerMultipart(req);
     const tipo = tipoCampo(fields);
     const poliza = fields.poliza ? String(fields.poliza).trim() : undefined;

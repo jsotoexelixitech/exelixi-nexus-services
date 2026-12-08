@@ -98,6 +98,30 @@ export function linkDias(): number {
 }
 
 /**
+ * Minutos de la sesión de la página pública (el link se cambia por una sesión corta). Sin
+ * variable = 30. Rango 5 a 120. Nunca dura más que el link.
+ */
+export function sesionPublicaMinutos(): number {
+  const raw = String(process.env.EXPEDIENTES_SESION_MINUTOS ?? '').trim();
+  const n = Number(raw);
+  if (raw === '' || !Number.isFinite(n)) return 30;
+  return Math.min(120, Math.max(5, Math.floor(n)));
+}
+
+/**
+ * Carga pública: segundos que la respuesta espera la lectura con IA. Si termina antes, el
+ * asegurado ve el resultado (validado u observado) en el momento; si no, se responde «recibido,
+ * en revisión» y la lectura sigue en segundo plano (avisa por correo como siempre). Sin variable
+ * = 20. Rango 0 a 90 (0 = nunca espera).
+ */
+export function esperaIaCargaMs(): number {
+  const raw = String(process.env.EXPEDIENTES_CARGA_ESPERA_IA_S ?? '').trim();
+  const n = Number(raw);
+  if (raw === '' || !Number.isFinite(n)) return 20_000;
+  return Math.min(90, Math.max(0, Math.floor(n))) * 1000;
+}
+
+/**
  * Cada cuántos minutos se concilia durante el día (emisiones nuevas → expediente, documentos
  * del OCR). Sin variable = 60. 0 = solo la tarea diaria. Rango 15 a 720.
  */
