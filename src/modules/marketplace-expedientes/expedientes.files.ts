@@ -234,6 +234,11 @@ export async function enviarDocumentoAlOcr(params: {
   empresaNombre?: string | null;
   /** Cédula o RIF en el mismo documento (patrimoniales). */
   aceptaRif?: boolean;
+  /**
+   * 8-dic: solo guardar el archivo, sin leerlo con IA (la lectura va después con /analizar). Un
+   * OCR anterior ignora el campo y lo lee como siempre (responde `ocr`).
+   */
+  soloGuardar?: boolean;
 }): Promise<OcrDocumentoResultado> {
   const cfg = ocrInternalConfig();
   if (!cfg) throw new OcrNoConfiguradoError();
@@ -252,6 +257,7 @@ export async function enviarDocumentoAlOcr(params: {
   form.append('empresaId', String(params.empresaId));
   if (params.empresaNombre) form.append('empresaNombre', params.empresaNombre);
   if (params.aceptaRif) form.append('aceptaRif', '1');
+  if (params.soloGuardar) form.append('soloGuardar', '1');
 
   const res = await fetch(`${cfg.url}/api/internal/expedientes/documento`, {
     method: 'POST',
