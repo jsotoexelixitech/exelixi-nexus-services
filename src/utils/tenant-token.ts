@@ -69,8 +69,11 @@ export interface PortalSsoTokenPayload {
   metadata: Record<string, unknown>;
   jti: string;
   exp?: number;
-  /** Destino del pase: 'monitor-expedientes' no exige canal/productor (usuarios internos). */
-  destino?: 'monitor-expedientes';
+  /**
+   * Destino del pase: 'monitor-expedientes' no exige canal/productor (usuarios internos);
+   * 'demo' es el pase público del portal demo de QA (GET /api/portal/demo): rol propio, sin monitor.
+   */
+  destino?: 'monitor-expedientes' | 'demo';
 }
 
 /**

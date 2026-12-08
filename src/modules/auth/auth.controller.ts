@@ -456,6 +456,8 @@ export class AuthController {
 
       let empresaId: number;
       let empresaNombre: string;
+      /** Sesión del portal demo público: el actor Sis2000 lo fija la configuración, no el cliente. */
+      let sesionDemo = false;
 
       if (apiKey) {
         const empresa = await prisma.empresa.findUnique({
@@ -484,7 +486,7 @@ export class AuthController {
           const decoded = jwt.verify(
             token,
             process.env.JWT_SECRET || 'secret',
-          ) as { empresaId: number; roleId: number };
+          ) as { empresaId: number; roleId: number; demo?: boolean };
           const empresa = await prisma.empresa.findUnique({
             where: { id: decoded.empresaId },
             select: { id: true, nombre: true, activo: true },
@@ -500,6 +502,7 @@ export class AuthController {
 
           // Inject roleId into req for later checks
           (req as any).userRole = decoded.roleId;
+          sesionDemo = decoded.demo === true;
         } catch (_err) {
           return res
             .status(401)
@@ -523,7 +526,20 @@ export class AuthController {
           details: metaParsed.error.issues,
         });
       }
-      const metadata = metaParsed.data;
+      let metadata = metaParsed.data;
+      if (sesionDemo) {
+        try {
+          const { aplicarIdentidadDemo } =
+            await import('../portal/portal-demo.service');
+          metadata = aplicarIdentidadDemo(metadata);
+        } catch (err) {
+          logger.warn(`ssoDelegate demo rechazado: ${getErrorMessage(err)}`);
+          return res.status(403).json({
+            success: false,
+            message: 'El acceso demo no está disponible.',
+          });
+        }
+      }
 
       // Monitor de expedientes desde el menú de Sis2000: mismo pase que el marketplace, pero
       // entra directo a /monitor-expedientes. No exige canal/productor (usuarios internos);
