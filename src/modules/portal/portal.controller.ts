@@ -9,6 +9,7 @@ import { getErrorMessage } from '../../utils/error-handler';
 import { loginPortalSis2000 } from './portal-sis2000-login.service';
 import { startPortalSsoSession } from './portal-sso-session.service';
 import { crearPaseDemo } from './portal-demo.service';
+import { crearEntradaColectivoDemo } from './colectivo-demo.service';
 
 function portalErrorStatus(error: unknown): number {
   if (error instanceof AppError) return error.statusCode;
@@ -85,6 +86,33 @@ export class PortalController {
         return;
       }
       logger.error(`[portal-demo] ${getErrorMessage(error)}`);
+      res
+        .status(503)
+        .json({ success: false, message: 'El demo no está disponible.' });
+    }
+  };
+
+  /**
+   * GET /api/portal/demo/colectivo
+   * Portal demo público (solo QA): ticket de un uso del Cotizador Colectivo y redirección.
+   * Apagado (COLECTIVO_DEMO_ENABLED distinto de true) responde 404.
+   */
+  demoColectivo = async (req: Request, res: Response): Promise<void> => {
+    res.set('Cache-Control', 'no-store');
+    res.set('Referrer-Policy', 'no-referrer');
+    try {
+      const entrada = await crearEntradaColectivoDemo();
+      logger.info(
+        `[colectivo-demo] ticket entregado empresa=${entrada.cempresa} productor=${entrada.cproductor} ip=${req.ip ?? ''}`,
+      );
+      res.redirect(302, entrada.redirectUrl);
+    } catch (error: unknown) {
+      const status = error instanceof AppError ? error.statusCode : 500;
+      if (status === 404) {
+        res.status(404).json({ success: false, message: 'Ruta no encontrada' });
+        return;
+      }
+      logger.error(`[colectivo-demo] ${getErrorMessage(error)}`);
       res
         .status(503)
         .json({ success: false, message: 'El demo no está disponible.' });

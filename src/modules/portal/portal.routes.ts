@@ -126,6 +126,31 @@ router.get('/demo', ssoSessionLimiter, controller.demo);
 
 /**
  * @openapi
+ * /api/portal/demo/colectivo:
+ *   get:
+ *     tags:
+ *       - Portal
+ *     summary: Entrada sin login al Cotizador Colectivo desde el portal demo (solo QA)
+ *     description: |
+ *       Pide al cotizador un `embed_ticket` de un solo uso para el productor demo
+ *       (`COLECTIVO_DEMO_CEMPRESA` / `COLECTIVO_DEMO_CPRODUCTOR`) y redirige a
+ *       `{COLECTIVO_DEMO_URL}?embed_ticket=…`. La identidad sale de variables de entorno, nunca
+ *       de la petición. Apagado por defecto: sin `COLECTIVO_DEMO_ENABLED=true` responde 404.
+ *       Comparte el límite de `/sso-session` (30 por minuto por IP).
+ *     responses:
+ *       302:
+ *         description: Redirección al cotizador con el ticket
+ *       404:
+ *         description: Demo apagado
+ *       429:
+ *         description: Demasiados intentos
+ *       503:
+ *         description: Mal configurado o el cotizador no entregó el ticket (detalle en el log)
+ */
+router.get('/demo/colectivo', ssoSessionLimiter, controller.demoColectivo);
+
+/**
+ * @openapi
  * /api/portal/audit:
  *   post:
  *     tags:
