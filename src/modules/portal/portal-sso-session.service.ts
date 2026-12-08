@@ -6,6 +6,7 @@ import { AppError } from '../../utils/app-error';
 import logger from '../../utils/logger';
 import { encrypt } from '../../utils/crypto';
 import { verifyPortalSsoToken } from '../../utils/tenant-token';
+import { leerConfigDemo, rolNoPermitidoDemo } from './portal-demo.service';
 import { SIS2000_PORTAL_EMAIL_DOMAIN } from './portal-sis2000-login.service';
 import {
   identidadPermitida,
@@ -63,7 +64,25 @@ export async function startPortalSsoSession(nexusToken: string) {
   }
   consumePass(pass.jti, pass.exp);
 
-  const roleId = envInt('PORTAL_SIS2000_ROLE_ID');
+  // Pase del portal demo (GET /api/portal/demo): rol propio, nunca administrador ni técnico.
+  const demo = pass.destino === 'demo';
+  let roleId: number | null;
+  if (demo) {
+    const cfg = leerConfigDemo(); // 404 si se apagó el demo después de acuñar el pase
+    if (pass.empresaId !== cfg.empresaId) {
+      throw new AppError('El acceso demo no es válido.', 401);
+    }
+    roleId = cfg.roleId;
+    const rol = await prisma.role.findUnique({ where: { id: roleId } });
+    if (!rol || rolNoPermitidoDemo(rol.nombre)) {
+      throw new AppError(
+        'Demo del marketplace mal configurado: PORTAL_DEMO_ROLE_ID debe ser un rol de productor.',
+        503,
+      );
+    }
+  } else {
+    roleId = envInt('PORTAL_SIS2000_ROLE_ID');
+  }
   if (!roleId) {
     throw new AppError(
       'Marketplace no configurado: defina PORTAL_SIS2000_ROLE_ID en nexus-api.',
@@ -100,8 +119,10 @@ export async function startPortalSsoSession(nexusToken: string) {
   const xlogin = str(m.xlogin);
 
   const identity = xlogin || (cusuario ? `u${cusuario}` : 'canal');
+  // El usuario espejo del demo nunca coincide con el de un usuario real de Sis2000.
+  const prefijo = demo ? 'sso.demo.' : 'sso.';
   const email = citem
-    ? `sso.${slug(identity)}.${slug(centidad + citem)}${
+    ? `${prefijo}${slug(identity)}.${slug(centidad + citem)}${
         cgestor ? `.${slug(cgestor)}` : ''
       }@${SIS2000_PORTAL_EMAIL_DOMAIN}`
     : `sso.${slug(identity)}.monitor@${SIS2000_PORTAL_EMAIL_DOMAIN}`;
@@ -121,7 +142,8 @@ export async function startPortalSsoSession(nexusToken: string) {
   const user = existing
     ? await prisma.usuario.update({
         where: { id: existing.id },
-        data: { nombre },
+        // Demo: el rol y la empresa siempre vuelven a los de la configuración.
+        data: demo ? { nombre, roleId, empresaId: empresa.id } : { nombre },
       })
     : await prisma.usuario.create({
         data: {
@@ -166,13 +188,15 @@ export async function startPortalSsoSession(nexusToken: string) {
       sisXlogin: xlogin || null,
       sisXusuario: str(m.xusuario) || null,
       sisEmail: str(m.email) || null,
+      // Sesión del portal demo: sin monitor y con el actor Sis2000 fijo en sso-delegate.
+      ...(demo ? { demo: true } : {}),
     },
     process.env.JWT_SECRET || 'secret',
-    { expiresIn: '8h' },
+    { expiresIn: demo ? '2h' : '8h' },
   );
 
   logger.info(
-    `[portal] SSO Sis2000 ok: ${identity} → usuario ${user.id} (${centidad}/${citem}${cgestor ? ` gestor ${cgestor}` : ''})`,
+    `[portal] SSO Sis2000 ok${demo ? ' (demo)' : ''}: ${identity} → usuario ${user.id} (${centidad}/${citem}${cgestor ? ` gestor ${cgestor}` : ''})`,
   );
 
   return {
@@ -188,6 +212,7 @@ export async function startPortalSsoSession(nexusToken: string) {
       canal: str(m.xcanal) || null,
       /** Rol Sis2000 del usuario (técnico vs productor): el portal lo reenvía en sso-delegate. */
       crol: str(m.crol) || null,
+      ...(demo ? { demo: true } : {}),
     },
   };
 }

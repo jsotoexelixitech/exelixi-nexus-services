@@ -99,6 +99,33 @@ router.post('/sso-session', ssoSessionLimiter, controller.ssoSession);
 
 /**
  * @openapi
+ * /api/portal/demo:
+ *   get:
+ *     tags:
+ *       - Portal
+ *     summary: Entrada al marketplace desde el portal demo público (solo QA)
+ *     description: |
+ *       Acuña un pase `portal_sso` de un solo uso (10 min, el mismo de sso-delegate target
+ *       `marketplace`) y redirige a `{PORTAL_DEMO_URL}?marca={PORTAL_DEMO_MARCA}&nexus_token=…`.
+ *       Cada visita recibe un pase nuevo. La identidad (empresa, productor, rol) sale de las
+ *       variables `PORTAL_DEMO_*`, nunca de la petición, y siempre es un productor: la sesión
+ *       demo no ve el monitor de expedientes y sso-delegate le fija el actor Sis2000.
+ *       Apagado por defecto: sin `PORTAL_DEMO_ENABLED=true` responde 404. Comparte el límite
+ *       de `/sso-session` (30 por minuto por IP).
+ *     responses:
+ *       302:
+ *         description: Redirección al portal con el pase en `nexus_token`
+ *       404:
+ *         description: Demo apagado
+ *       429:
+ *         description: Demasiados intentos
+ *       503:
+ *         description: Demo encendido pero mal configurado (detalle en el log)
+ */
+router.get('/demo', ssoSessionLimiter, controller.demo);
+
+/**
+ * @openapi
  * /api/portal/audit:
  *   post:
  *     tags:

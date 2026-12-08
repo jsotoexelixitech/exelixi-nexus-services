@@ -65,6 +65,8 @@ export interface SesionSis2000Claims {
   sisXlogin?: string | null;
   sisXusuario?: string | null;
   sisEmail?: string | null;
+  /** Sesión del portal demo público (GET /api/portal/demo): nunca entra al monitor. */
+  demo?: boolean;
 }
 
 /** Identidades de la sesión del portal (req.user = JWT decodificado). */
@@ -97,6 +99,8 @@ export function sesionPermitida(
   user: (AuthRequest['user'] & SesionSis2000Claims) | undefined,
 ): boolean {
   if (!user) return false;
+  // El demo público nunca ve el monitor, aunque la lista sea «*» o QA esté abierto.
+  if (user.demo === true) return false;
   if (identidadPermitida(identidadesDeSesion(user))) return true;
   return permitidoPorCorreoSis2000(norm(user.email));
 }

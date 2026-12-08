@@ -8,6 +8,7 @@ import { AppError } from '../../utils/app-error';
 import { getErrorMessage } from '../../utils/error-handler';
 import { loginPortalSis2000 } from './portal-sis2000-login.service';
 import { startPortalSsoSession } from './portal-sso-session.service';
+import { crearPaseDemo } from './portal-demo.service';
 
 function portalErrorStatus(error: unknown): number {
   if (error instanceof AppError) return error.statusCode;
@@ -63,6 +64,33 @@ export class PortalController {
    * POST /api/portal/sso-session
    * Canjea el pase de Sis2000 (sso-delegate target "marketplace") por la sesión del portal.
    */
+  /**
+   * GET /api/portal/demo
+   * Portal demo público (solo QA): acuña un pase de un solo uso y redirige al marketplace.
+   * Apagado (PORTAL_DEMO_ENABLED distinto de true) responde 404.
+   */
+  demo = (req: Request, res: Response): void => {
+    res.set('Cache-Control', 'no-store');
+    res.set('Referrer-Policy', 'no-referrer');
+    try {
+      const pase = crearPaseDemo();
+      logger.info(
+        `[portal-demo] pase entregado empresa=${pase.empresaId} productor=${pase.cproductor} jti=${pase.jti} ip=${req.ip ?? ''}`,
+      );
+      res.redirect(302, pase.redirectUrl);
+    } catch (error: unknown) {
+      const status = error instanceof AppError ? error.statusCode : 500;
+      if (status === 404) {
+        res.status(404).json({ success: false, message: 'Ruta no encontrada' });
+        return;
+      }
+      logger.error(`[portal-demo] ${getErrorMessage(error)}`);
+      res
+        .status(503)
+        .json({ success: false, message: 'El demo no está disponible.' });
+    }
+  };
+
   ssoSession = async (req: Request, res: Response): Promise<void> => {
     const { nexus_token } = (req.body ?? {}) as { nexus_token?: unknown };
     if (
