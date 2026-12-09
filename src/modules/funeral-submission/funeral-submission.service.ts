@@ -1,8 +1,16 @@
 import { limiteLista, terminosBusqueda, whereBusqueda } from './funeral-submission-list';
 import { Prisma } from '@prisma/client';
 import prisma from '../../config/prisma';
-import { startCheckoutLink, inferModuloGroupId } from '../flow/flow.service';
+import {
+  startCheckoutLink,
+  inferModuloGroupId,
+  getSessionForCheckout,
+} from '../flow/flow.service';
 import { buildFuneralCheckoutPatch } from './funeral-checkout-patch';
+import {
+  buildScoringCheckoutPatch,
+  esProductoNoPersonas,
+} from './scoring-checkout-patch';
 import { sendFuneralPaymentLinkEmail } from './funeral-approval-mail';
 import { sendFuneralReviewAlertEmail } from './funeral-review-mail';
 import { sendFuneralRejectedEmail } from './funeral-rejected-mail';
@@ -69,7 +77,9 @@ function resolveTomadorEmail(
 /** Producto que eligió el SSO (lo guarda emisión en el snapshot). */
 function productLabelFromSnapshot(snapshot: unknown): string | undefined {
   const label = asSnapshot(snapshot).productLabel;
-  return typeof label === 'string' && label.trim() ? label.trim() : undefined;
+  if (typeof label !== 'string' || !label.trim()) return undefined;
+  // «RCV (cotización)» → «RCV» para asuntos y textos de correo.
+  return label.replace(/s*(cotizaci[oó]n)s*$/i, '').trim() || undefined;
 }
 
 function mailFlagsFromSnapshot(snapshot: unknown): {
@@ -328,24 +338,44 @@ export class FuneralSubmissionService {
 
     const snapshot = asSnapshot(existing.snapshot);
 
-    const moduloGroupId = await inferModuloGroupId(existing.empresaId);
-    if (!moduloGroupId) {
-      throw new Error(
-        'No se encontró grupo de módulos activo para esta empresa.',
-      );
-    }
-
     const expiresAt = new Date(
       Date.now() + PAYMENT_LINK_TTL_HOURS * 60 * 60 * 1000,
     );
 
-    const patch = buildFuneralCheckoutPatch(snapshot, {
-      submissionId: id,
-      originSessionId: existing.sessionId,
-      cplan: existing.cplan,
-      planName: existing.planName ?? undefined,
-      paymentExpiresAt: expiresAt,
-    });
+    let moduloGroupId: number | null;
+    let patch: Record<string, unknown>;
+
+    if (esProductoNoPersonas(snapshot)) {
+      // RCV / cotización RCV / patrimoniales: cobro del producto, con la cadena de la sesión original.
+      const origen = await getSessionForCheckout(existing.sessionId);
+      if (!origen) {
+        throw new Error(
+          'No se encontró la sesión original de la solicitud para generar el cobro.',
+        );
+      }
+      moduloGroupId = origen.moduloGroupId;
+      patch = buildScoringCheckoutPatch(snapshot, origen.data, {
+        submissionId: id,
+        originSessionId: existing.sessionId,
+        cplan: existing.cplan,
+        planName: existing.planName ?? undefined,
+        paymentExpiresAt: expiresAt,
+      });
+    } else {
+      moduloGroupId = await inferModuloGroupId(existing.empresaId);
+      if (!moduloGroupId) {
+        throw new Error(
+          'No se encontró grupo de módulos activo para esta empresa.',
+        );
+      }
+      patch = buildFuneralCheckoutPatch(snapshot, {
+        submissionId: id,
+        originSessionId: existing.sessionId,
+        cplan: existing.cplan,
+        planName: existing.planName ?? undefined,
+        paymentExpiresAt: expiresAt,
+      });
+    }
 
     const linkResult = await startCheckoutLink(
       existing.empresaId,

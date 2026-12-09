@@ -906,6 +906,14 @@ export async function getSession(sid: string, conTokens = false) {
   return formatSessionResponse(s, conTokens);
 }
 
+/** Datos y cadena de módulos de la sesión original (mesa técnica: cobro RCV / patrimoniales). */
+export async function getSessionForCheckout(
+  sid: string,
+): Promise<{ moduloGroupId: number; data: Record<string, unknown> } | null> {
+  const s = await loadSession(sid);
+  return s ? { moduloGroupId: s.moduloGroupId, data: s.data } : null;
+}
+
 export async function saveSession(sid: string, patch: Record<string, unknown>) {
   const s = await loadSession(sid);
   if (!s) return null;
