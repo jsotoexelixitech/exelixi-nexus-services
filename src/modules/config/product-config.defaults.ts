@@ -11,7 +11,7 @@ import {
   FUNERAL_HEALTH_SCORING_RULES_DEFAULT,
 } from './funeral-health-questions.default';
 
-export type Producto = 'rcv' | 'funerario' | 'patrimoniales';
+export type Producto = 'rcv' | 'funerario' | 'patrimoniales' | 'colectivo';
 export type Modulo = 'ocr' | 'formulario' | 'pagos' | 'emision';
 
 const RCV_DOCS_DDS = [
@@ -284,5 +284,12 @@ export const DEFAULT_CONFIGS: Record<Producto, Record<Modulo, object>> = {
     formulario: FORMULARIO_DEFAULT_PATRIMONIALES,
     pagos: PAGOS_DEFAULT_FUNERARIO,
     emision: EMISION_DEFAULT_PATRIMONIALES,
+  },
+  // Cotizador colectivo: solo usa el módulo de pagos; el resto no aplica.
+  colectivo: {
+    ocr: {},
+    formulario: {},
+    pagos: PAGOS_DEFAULT_FUNERARIO,
+    emision: {},
   },
 };
