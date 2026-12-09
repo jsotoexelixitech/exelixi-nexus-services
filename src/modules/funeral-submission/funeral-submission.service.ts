@@ -9,6 +9,8 @@ import {
 import { buildFuneralCheckoutPatch } from './funeral-checkout-patch';
 import {
   buildScoringCheckoutPatch,
+  mismoTomador,
+  productLabelFromSnapshot,
   esProductoNoPersonas,
 } from './scoring-checkout-patch';
 import { sendFuneralPaymentLinkEmail } from './funeral-approval-mail';
@@ -72,14 +74,6 @@ function resolveTomadorEmail(
   const fromCol = String(column || '').trim();
   if (fromCol.includes('@')) return fromCol;
   return emailFromPerson(asSnapshot(snapshot).tomador);
-}
-
-/** Producto que eligió el SSO (lo guarda emisión en el snapshot). */
-function productLabelFromSnapshot(snapshot: unknown): string | undefined {
-  const label = asSnapshot(snapshot).productLabel;
-  if (typeof label !== 'string' || !label.trim()) return undefined;
-  // «RCV (cotización)» → «RCV» para asuntos y textos de correo.
-  return label.replace(/s*(cotizaci[oó]n)s*$/i, '').trim() || undefined;
 }
 
 function mailFlagsFromSnapshot(snapshot: unknown): {
@@ -351,6 +345,16 @@ export class FuneralSubmissionService {
       if (!origen) {
         throw new Error(
           'No se encontró la sesión original de la solicitud para generar el cobro.',
+        );
+      }
+      if (origen.empresaId !== existing.empresaId) {
+        throw new Error(
+          'La sesión original no pertenece a la empresa de la solicitud.',
+        );
+      }
+      if (!mismoTomador(snapshot.tomador, origen.data.tomador)) {
+        throw new Error(
+          'El tomador de la solicitud no coincide con el de la sesión original.',
         );
       }
       moduloGroupId = origen.moduloGroupId;

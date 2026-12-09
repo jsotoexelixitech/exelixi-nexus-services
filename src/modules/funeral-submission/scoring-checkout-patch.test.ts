@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildScoringCheckoutPatch,
+  productLabelFromSnapshot,
   esProductoNoPersonas,
+  mismoTomador,
 } from './scoring-checkout-patch';
 
 const sesion = {
@@ -86,5 +88,22 @@ describe('buildScoringCheckoutPatch', () => {
     expect(esProductoNoPersonas({ product: 'rcv-cotizacion' })).toBe(true);
     expect(esProductoNoPersonas({ product: 'funerario' })).toBe(false);
     expect(esProductoNoPersonas({})).toBe(false);
+  });
+});
+
+describe('mismoTomador', () => {
+  it('coincide ignorando formato', () => {
+    expect(mismoTomador({ identificacion: '123.456' }, { identificacion: '123456' })).toBe(true);
+  });
+  it('rechaza distinto o vacío', () => {
+    expect(mismoTomador({ identificacion: '1' }, { identificacion: '2' })).toBe(false);
+    expect(mismoTomador({ identificacion: '1' }, {})).toBe(false);
+  });
+});
+
+describe('productLabelFromSnapshot', () => {
+  it('quita (cotización) y respeta otras etiquetas', () => {
+    expect(productLabelFromSnapshot({ productLabel: 'RCV (cotización)' })).toBe('RCV');
+    expect(productLabelFromSnapshot({ productLabel: 'Seguro Funerario' })).toBe('Seguro Funerario');
   });
 });

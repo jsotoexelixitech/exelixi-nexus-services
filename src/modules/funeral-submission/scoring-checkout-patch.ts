@@ -40,7 +40,30 @@ const CLAVES_EXCLUIDAS = [
   'funeralApprovedCheckout',
   'funeralPaymentExpiresAt',
   'quoteState',
+  'access_token',
+  'accessUrl',
+  'accessToken',
 ];
+
+function idTomador(v: unknown): string {
+  const t = v && typeof v === 'object' ? (v as Record<string, unknown>) : {};
+  return String(t.identificacion ?? '')
+    .replace(/[^0-9a-z]/gi, '')
+    .toUpperCase();
+}
+
+/**
+ * La sesión original solo se reutiliza si es del mismo tomador que aprobó la mesa.
+ * Si alguna no trae identificación no hay con qué contrastar: no coincide.
+ */
+export function mismoTomador(
+  snapshotTomador: unknown,
+  sesionTomador: unknown,
+): boolean {
+  const a = idTomador(snapshotTomador);
+  const b = idTomador(sesionTomador);
+  return !!a && !!b && a === b;
+}
 
 function round2(n: number): number {
   return Math.round(n * 100) / 100;
@@ -174,3 +197,12 @@ export function buildScoringCheckoutPatch(
       : {}),
   };
 }
+
+/** Producto que eligió el SSO (lo guarda emisión en el snapshot). */
+export function productLabelFromSnapshot(snapshot: unknown): string | undefined {
+  const label = (snapshot && typeof snapshot === 'object' ? (snapshot as Record<string, unknown>) : {}).productLabel;
+  if (typeof label !== 'string' || !label.trim()) return undefined;
+  // «RCV (cotización)» → «RCV» para asuntos y textos de correo.
+  return label.replace(/\s*\(cotizaci[oó]n\)\s*$/i, '').trim() || undefined;
+}
+
