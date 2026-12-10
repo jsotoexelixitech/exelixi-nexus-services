@@ -407,6 +407,17 @@ describe('logs sin credenciales', () => {
     );
   });
 
+  it('la vista respeta los requisitos propios del expediente (snapshot), igual que la subida', async () => {
+    const c = await crear();
+    await db.mktExpediente.update({
+      where: { id: c.id },
+      data: { snapshot: { integracion: { requisitos: ['cedula', 'certificado_medico'] } } },
+    });
+    const r = await vista(await abrir(c));
+    expect(r.status).toBe(200);
+    expect(r.body.data.requisitos.map((q: any) => q.tipo)).toEqual(['cedula', 'certificado_medico']);
+  });
+
   it('el servidor no escribe la sesión ni la cédula en el logger', async () => {
     const c = await crear();
     const sesion = await abrir(c);

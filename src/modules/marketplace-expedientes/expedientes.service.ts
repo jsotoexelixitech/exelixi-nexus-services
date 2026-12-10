@@ -3065,7 +3065,7 @@ export class ExpedientesService {
     const agregados = new Map<string, Item>();
     for (const e of expedientes) {
       const filas = reqs.get(e.id) ?? [];
-      for (const tipo of requisitosAplicables(e.producto, config)) {
+      for (const tipo of requisitosAplicables(e, config)) {
         const r = filas.find((x) => x.tipo === tipo);
         const guardado =
           r?.estado ?? (e.infoDocumental ? 'faltante' : 'sin_informacion');
@@ -3318,7 +3318,7 @@ export class ExpedientesService {
       tiposPendientes: [
         ...new Set(
           expedientes.flatMap((e) =>
-            requisitosAplicables(e.producto, config).filter((t) =>
+            requisitosAplicables(e, config).filter((t) =>
               esPendiente(
                 (reqsDespues.get(e.id) ?? []).find((r) => r.tipo === t)?.estado ??
                   (e.infoDocumental ? 'faltante' : 'sin_informacion'),
