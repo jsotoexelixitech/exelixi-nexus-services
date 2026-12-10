@@ -152,6 +152,7 @@ import {
 } from './expedientes.kpis';
 import { desgloseIncompletos } from './expedientes.categorias';
 import { contarPendientesCanal } from './expedientes.relleno-canal';
+import { firmarArchivos } from '../../utils/files-firmados';
 import {
   contactosDeWizard,
   correosDe,
@@ -2108,6 +2109,8 @@ export class ExpedientesService {
     await catalogoCanales();
     const item = this.toItem(e, reqs, exclusiones, config);
     const texto = (v: unknown) => (typeof v === 'string' ? v : null);
+    /** URL firmada (TTL corto) por ref; null si el OCR no responde. El ref canónico no cambia. */
+    const firmas = await firmarArchivos(reqs.map((r) => r.ref));
     return {
       ...item,
       validacion: config.validacion,
@@ -2116,7 +2119,11 @@ export class ExpedientesService {
           .filter((r) => r.ref)
           .map((r) => [
             r.tipo,
-            { ref: r.ref, recibido: r.estado !== 'faltante' },
+            {
+              ref: r.ref,
+              recibido: r.estado !== 'faltante',
+              urlFirmada: firmas.get(r.ref as string) ?? null,
+            },
           ]),
       ),
       requisitos: item.requisitos.map((r) => {
@@ -2125,6 +2132,7 @@ export class ExpedientesService {
           ...r,
           origen: row?.origen ?? null,
           tieneArchivo: !!row?.ref,
+          urlFirmada: row?.ref ? (firmas.get(row.ref) ?? null) : null,
           recibidoEn: row?.recibidoEn ?? null,
           validadoEn: row?.validadoEn ?? null,
           validadoPor: row?.validadoPor ?? null,
