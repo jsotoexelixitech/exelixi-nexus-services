@@ -5,7 +5,7 @@
 export function enmascararUrl(url: string): string {
   return String(url ?? '')
     .replace(
-      /(\/expedientes\/publico\/)(?!acceso-poliza|sesion)[A-Za-z0-9_-]{20,}/g,
+      /(\/expedientes\/publico\/)(?!acceso-poliza|sesion)[A-Za-z0-9._-]{20,}/g,
       '$1:token',
     )
     .replace(/([?&](?:t|token|sesion)=)[^&#\s]*/gi, '$1***');

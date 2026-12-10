@@ -397,6 +397,16 @@ describe('logs sin credenciales', () => {
     );
   });
 
+  it('enmascara la sesión s1.<id>.<ms>.<firma> del flujo con código (lleva puntos)', () => {
+    const s1 = `s1.123.1765000000000.${'B'.repeat(43)}`;
+    expect(enmascararUrl(`/api/expedientes/publico/${s1}`)).toBe(
+      '/api/expedientes/publico/:token',
+    );
+    expect(enmascararUrl(`/api/expedientes/publico/${s1}/upload`)).toBe(
+      '/api/expedientes/publico/:token/upload',
+    );
+  });
+
   it('el servidor no escribe la sesión ni la cédula en el logger', async () => {
     const c = await crear();
     const sesion = await abrir(c);
