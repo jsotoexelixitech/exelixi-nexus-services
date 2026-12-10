@@ -75,8 +75,15 @@ import {
   ocrInternalConfig,
   ocrTimeoutMs,
   publicBaseUrl,
+  sesionInactividadMin,
   sesionPublicaMinutos,
 } from './expedientes.env';
+import {
+  hashAuditoria,
+  MENSAJE_MOTIVO_GENERICO,
+  MENSAJE_SESION_TERMINADA,
+  MENSAJE_TIPO_NO_PENDIENTE,
+} from './expedientes.seguridad';
 import {
   crearSesion,
   ErrorAcceso,
@@ -3398,10 +3405,8 @@ export class ExpedientesService {
   private enlaceVigente(
     enlace: MktExpedienteEnlace | null,
   ): MktExpedienteEnlace {
-    if (
-      !enlace ||
-      !['carga_documental', 'carga_documental_poliza'].includes(enlace.proposito)
-    ) {
+    // El acceso por póliza NO usa este camino: su sesión viaja en cabecera (resolverSesionHeader).
+    if (!enlace || enlace.proposito !== 'carga_documental') {
       throw new ErrorAcceso('Enlace no válido.', 404, 'enlace_invalido');
     }
     if (enlace.revocadoEn)
@@ -3412,13 +3417,13 @@ export class ExpedientesService {
       );
     if (enlace.usadoEn)
       throw new ErrorAcceso(
-        'Este enlace ya fue utilizado. Ya recibimos tus documentos.',
+        'Este enlace ya fue utilizado. Ya recibimos sus documentos.',
         410,
         'enlace_usado',
       );
     if (enlace.expiraEn.getTime() <= Date.now())
       throw new ErrorAcceso(
-        'Este enlace venció. Revisa el correo más reciente.',
+        'Este enlace venció. Revise el correo más reciente.',
         410,
         'enlace_vencido',
       );
@@ -3430,11 +3435,14 @@ export class ExpedientesService {
     if (!formatoTokenValido(token)) {
       throw new ErrorAcceso('Enlace no válido.', 404, 'enlace_invalido');
     }
-    const enlace = this.enlaceVigente(
-      await prisma.mktExpedienteEnlace.findUnique({
-        where: { tokenHash: hashToken(token) },
-      }),
-    );
+    const hallado = await prisma.mktExpedienteEnlace.findUnique({
+      where: { tokenHash: hashToken(token) },
+    });
+    // La sesión del acceso por póliza solo vale en la cabecera X-Expediente-Sesion, nunca en la ruta.
+    if (hallado?.proposito === 'carga_documental_poliza') {
+      throw new ErrorAcceso(MENSAJE_SESION_TERMINADA, 401, 'sesion_vencida');
+    }
+    const enlace = this.enlaceVigente(hallado);
     return { enlace, expedientes: await this.expedientesDelEnlace(enlace) };
   }
 
@@ -3469,6 +3477,180 @@ export class ExpedientesService {
       data: { ultimoAccesoEn: new Date() },
     });
     return sesion;
+  }
+
+  // ─── Sesión del acceso sin código (cabecera X-Expediente-Sesion) ────────
+
+  /**
+   * Sesión por póliza → enlace vigente + sus expedientes. Vence a los EXPEDIENTES_SESION_INACTIVIDAD_MIN
+   * sin actividad (medida al INICIO de la petición: una subida lenta no la corta a mitad) o al tope
+   * absoluto; cada uso válido la renueva. Un solo error (401 sesion_vencida) para no existe, vencida,
+   * inactiva, revocada o ya usada.
+   */
+  async resolverSesionHeader(token: string, ip?: string) {
+    const terminada = () =>
+      new ErrorAcceso(MENSAJE_SESION_TERMINADA, 401, 'sesion_vencida');
+    if (!formatoTokenValido(token)) throw terminada();
+    const enlace = await prisma.mktExpedienteEnlace.findUnique({
+      where: { tokenHash: hashToken(token) },
+    });
+    if (!enlace || enlace.proposito !== 'carga_documental_poliza')
+      throw terminada();
+    if (enlace.revocadoEn || enlace.usadoEn) throw terminada();
+    const ahora = Date.now();
+    const ultimo = (enlace.ultimoAccesoEn ?? enlace.createdAt).getTime();
+    if (
+      enlace.expiraEn.getTime() <= ahora ||
+      ahora - ultimo > sesionInactividadMin() * 60_000
+    ) {
+      // Se cierra una vez: las siguientes peticiones caen en «revocada» sin más eventos.
+      await prisma.mktExpedienteEnlace
+        .update({
+          where: { id: enlace.id },
+          data: { revocadoEn: new Date(ahora) },
+        })
+        .catch(() => undefined);
+      await this.eventoSesion(enlace, 'sesion_vencida', ip);
+      throw terminada();
+    }
+    await prisma.mktExpedienteEnlace.update({
+      where: { id: enlace.id },
+      data: { ultimoAccesoEn: new Date(ahora), accesos: { increment: 1 } },
+    });
+    return { enlace, expedientes: await this.expedientesDelEnlace(enlace) };
+  }
+
+  private async eventoSesion(
+    enlace: MktExpedienteEnlace,
+    tipo: string,
+    ip?: string,
+    extra: Record<string, unknown> = {},
+  ) {
+    const ids = Array.isArray(enlace.expedienteIds)
+      ? enlace.expedienteIds.map(Number).filter((n) => Number.isInteger(n))
+      : [];
+    await this.evento(ids[0] ?? null, tipo, 'asegurado_sin_codigo', {
+      enlaceId: enlace.id,
+      ipHash: hashAuditoria(`ip|${ip ?? ''}`),
+      ...extra,
+    }).catch(() => undefined);
+  }
+
+  /** Cierre voluntario: revoca la sesión. Idempotente y sin distinguir casos. */
+  async cerrarSesionPoliza(token: string, ip?: string): Promise<void> {
+    if (!formatoTokenValido(token)) return;
+    const enlace = await prisma.mktExpedienteEnlace.findUnique({
+      where: { tokenHash: hashToken(token) },
+    });
+    if (
+      !enlace ||
+      enlace.proposito !== 'carga_documental_poliza' ||
+      enlace.revocadoEn
+    )
+      return;
+    await prisma.mktExpedienteEnlace.update({
+      where: { id: enlace.id },
+      data: { revocadoEn: new Date() },
+    });
+    await this.eventoSesion(enlace, 'sesion_cerrada', ip);
+  }
+
+  /**
+   * Vista mínima de la sesión por póliza: primer nombre, póliza enmascarada y, por documento,
+   * solo tipo, etiqueta y estado (pendiente | observado | recibido). Nunca nombre completo,
+   * número de póliza, datos del vehículo ni el motivo escrito por un operador.
+   */
+  async vistaSesionPoliza(ctx: {
+    enlace: MktExpedienteEnlace;
+    expedientes: Exp[];
+  }) {
+    const config = await this.getConfig();
+    const { enlace, expedientes } = ctx;
+    const reqs = await this.requisitosDe(expedientes.map((e) => e.id));
+    const prioridad: Record<string, number> = {
+      observado: 3,
+      pendiente: 2,
+      recibido: 1,
+    };
+    type Item = {
+      tipo: string;
+      label: string;
+      estado: 'pendiente' | 'observado' | 'recibido';
+      motivo?: string;
+    };
+    const agregados = new Map<string, Item>();
+    for (const e of expedientes) {
+      const filas = reqs.get(e.id) ?? [];
+      for (const tipo of requisitosAplicables(e.producto, config)) {
+        const r = filas.find((x) => x.tipo === tipo);
+        const guardado = r?.estado ?? estadoSinFila(tipo);
+        if (guardado === 'sin_informacion' || guardado === 'no_aplica')
+          continue;
+        const estado: Item['estado'] =
+          guardado === 'observado'
+            ? 'observado'
+            : guardado === 'recibido' || guardado === 'validado'
+              ? 'recibido'
+              : 'pendiente';
+        const diag = r ? diagnosticoVigente(r) : null;
+        const item: Item = { tipo, label: requisitoLabelDe(tipo, e), estado };
+        if (estado === 'observado') {
+          // Solo la lectura de la IA; lo escrito a mano por un operador no sale tal cual.
+          item.motivo =
+            diag && r?.decision === 'ia'
+              ? motivoParaAsegurado(diag)
+              : MENSAJE_MOTIVO_GENERICO;
+        }
+        const prev = agregados.get(tipo);
+        if (!prev || prioridad[estado] > prioridad[prev.estado])
+          agregados.set(tipo, item);
+      }
+    }
+    const t = (v: string) => v.toUpperCase().replace(/[^A-Z0-9]/g, '');
+    const mascaras = [
+      ...new Set(
+        expedientes.map((e) => `•••• ${t(e.cnpoliza).slice(-4)}`.trim()),
+      ),
+    ];
+    return {
+      primerNombre: expedientes[0] ? primerNombre(expedientes[0]) : null,
+      polizaMascara: mascaras.join(', ') || null,
+      producto: expedientes[0]?.producto ?? null,
+      requisitos: [...agregados.values()],
+      expiraEn: enlace.expiraEn,
+      inactividadMin: sesionInactividadMin(),
+    };
+  }
+
+  /** Carga con la sesión por póliza. Respuesta mínima: nunca el veredicto de la IA. */
+  async cargaSesionPoliza(
+    ctx: { enlace: MktExpedienteEnlace; expedientes: Exp[] },
+    tipo: string,
+    file: ArchivoCargado,
+    ip?: string,
+  ) {
+    const r = await this.cargaPublicaCon(
+      ctx.enlace,
+      ctx.expedientes,
+      tipo,
+      undefined,
+      file,
+    ).catch((err: unknown) => {
+      if (err instanceof AppError && err.statusCode === 409)
+        throw new ErrorAcceso(
+          MENSAJE_TIPO_NO_PENDIENTE,
+          409,
+          'tipo_no_pendiente',
+        );
+      throw err;
+    });
+    await this.eventoSesion(ctx.enlace, 'sesion_carga', ip, { tipo });
+    return {
+      ok: true,
+      tipo,
+      estado: 'recibido' as const,
+      quedan: r.tiposPendientes.length,
+    };
   }
 
   private async expedientesDelEnlace(enlace: MktExpedienteEnlace) {
@@ -3572,8 +3754,18 @@ export class ExpedientesService {
     polizaRef: string | undefined,
     file: ArchivoCargado,
   ) {
-    const config = await this.getConfig();
     const { enlace, expedientes } = await this.resolverAcceso(token);
+    return this.cargaPublicaCon(enlace, expedientes, tipo, polizaRef, file);
+  }
+
+  private async cargaPublicaCon(
+    enlace: MktExpedienteEnlace,
+    expedientes: Exp[],
+    tipo: string,
+    polizaRef: string | undefined,
+    file: ArchivoCargado,
+  ) {
+    const config = await this.getConfig();
     const reqs = await this.requisitosDe(expedientes.map((e) => e.id));
     // v12: el sobrescrito también se puede cargar de nuevo (sin fila, el condicional no aplica).
     const pendienteEn = (e: Exp) => {
@@ -3647,6 +3839,19 @@ export class ExpedientesService {
           ? { resultado: resultados[0].diagnostico.resultado }
           : null,
       enlaceConsumido: !quedan,
+      /** Tipos de documento que siguen pendientes en la sesión. */
+      tiposPendientes: [
+        ...new Set(
+          expedientes.flatMap((e) =>
+            requisitosAplicables(e.producto, config).filter((t) =>
+              esPendiente(
+                (reqsDespues.get(e.id) ?? []).find((r) => r.tipo === t)?.estado ??
+                  estadoSinFila(t),
+              ),
+            ),
+          ),
+        ),
+      ],
       // La IA lo revisa después; si sale observado, el cliente recibe un correo con enlace nuevo.
       enRevision: resultados.some((r) => r.enRevision === true),
     };

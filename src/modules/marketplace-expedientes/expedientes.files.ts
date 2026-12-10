@@ -28,7 +28,6 @@ export function formatoTokenValido(token: unknown): token is string {
 // ─── Archivos ───────────────────────────────────────────────────────────────
 
 export const MAX_FILE_BYTES = 25 * 1024 * 1024;
-const MAX_BODY_BYTES = MAX_FILE_BYTES + 1024 * 1024;
 
 export interface ArchivoCargado {
   buffer: Buffer;
@@ -80,14 +79,18 @@ export function detectarTipoArchivo(
  */
 export async function leerMultipart(
   req: Request,
+  opts: { maxBytes?: number } = {},
 ): Promise<{ file: ArchivoCargado; fields: Record<string, string> }> {
   const ctype = String(req.headers['content-type'] ?? '');
   if (!ctype.toLowerCase().startsWith('multipart/form-data')) {
     throw new AppError('Envíe el archivo como multipart/form-data.', 400);
   }
+  const maxFile = opts.maxBytes ?? MAX_FILE_BYTES;
+  const maxBody = maxFile + 1024 * 1024;
+  const maxMb = Math.round(maxFile / (1024 * 1024));
   const declared = Number(req.headers['content-length'] ?? 0);
-  if (declared > MAX_BODY_BYTES) {
-    throw new AppError('El archivo supera el máximo de 25 MB.', 413);
+  if (declared > maxBody) {
+    throw new AppError(`El archivo supera el máximo de ${maxMb} MB.`, 413);
   }
 
   let total = 0;
@@ -95,7 +98,7 @@ export async function leerMultipart(
   const limiter = new Transform({
     transform(chunk: Buffer, _enc, cb) {
       total += chunk.length;
-      if (total > MAX_BODY_BYTES) {
+      if (total > maxBody) {
         excedido = true;
         cb(new Error('limite'));
         return;
@@ -116,7 +119,7 @@ export async function leerMultipart(
     form = await webReq.formData();
   } catch {
     if (excedido)
-      throw new AppError('El archivo supera el máximo de 25 MB.', 413);
+      throw new AppError(`El archivo supera el máximo de ${maxMb} MB.`, 413);
     throw new AppError('No se pudo leer el archivo enviado.', 400);
   }
 
@@ -132,8 +135,8 @@ export async function leerMultipart(
   if (!file) throw new AppError('Falta el archivo (campo file).', 400);
   const f = file as File;
   if (f.size === 0) throw new AppError('El archivo está vacío.', 400);
-  if (f.size > MAX_FILE_BYTES) {
-    throw new AppError('El archivo supera el máximo de 25 MB.', 413);
+  if (f.size > maxFile) {
+    throw new AppError(`El archivo supera el máximo de ${maxMb} MB.`, 413);
   }
   const buffer = Buffer.from(await f.arrayBuffer());
   const mimetype = detectarTipoArchivo(buffer);

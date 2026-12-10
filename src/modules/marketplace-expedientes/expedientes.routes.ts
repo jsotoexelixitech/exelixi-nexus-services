@@ -13,7 +13,7 @@
  * OCR por canal, exclusiones) responden 403 (`sinSso`); las lecturas no cambian.
  */
 import { NextFunction, Request, Response, Router } from 'express';
-import rateLimit from 'express-rate-limit';
+import rateLimit, { ipKeyGenerator } from 'express-rate-limit';
 import { ZodError } from 'zod';
 import { authenticate, AuthRequest } from '../../middlewares/auth.middleware';
 import { requirePortalAdmin } from '../portal/portal-admin.middleware';
@@ -25,6 +25,10 @@ import {
   expedientesAccesoLibre,
   expedientesEnabled,
   expedientesJobsManualPermitido,
+  polizaBloqueoMin,
+  publicoMaxMb,
+  sesionMaxCargas,
+  sesionTopeMin,
   historicoConfig,
   historicoMotivoApagado,
   MENSAJE_OCR_CANAL_SOLO_LECTURA,
@@ -49,10 +53,7 @@ import { XLSX_CONTENT_TYPE } from './expedientes.excel';
 import { revisarHuellas, vistaHuellas } from './expedientes.huellas';
 import { ejecutarRifCompartido } from './expedientes.rif-compartido';
 import { corregirNombres } from './expedientes.nombres';
-import {
-  ejecutarSincronizacionPagos,
-  vistaPagos,
-} from './expedientes.pagos';
+import { ejecutarSincronizacionPagos, vistaPagos } from './expedientes.pagos';
 import {
   requireListaMonitor,
   requireSinSso,
@@ -87,8 +88,17 @@ import { leerMultipart } from './expedientes.files';
 import {
   accesoPolizaSchema,
   accesoPorPoliza,
-  MENSAJE_DATOS_NO_COINCIDEN,
+  normalizarPoliza,
 } from './expedientes.acceso-poliza';
+import {
+  cabecerasPublicas,
+  hashAuditoria,
+  hashClave,
+  MENSAJE_ARCHIVO_NO_VALIDO,
+  MENSAJE_DEMASIADOS_INTENTOS,
+  MENSAJE_GENERICO_ACCESO,
+  sesionDeCabecera,
+} from './expedientes.seguridad';
 import {
   claveAsegurado,
   CODIGO_MINUTOS,
@@ -414,7 +424,6 @@ router.post(
   }),
 );
 
-
 // ─── Archivo cambiado después de analizarse (huella sha256 vía OCR; solo aviso, sin correos) ────
 
 /** Estado de la revisión y último resumen. Solo cifras. */
@@ -462,7 +471,8 @@ router.post(
     const vp = req.body?.vistaPrevia;
     if (vp !== undefined && typeof vp !== 'boolean')
       throw new AppError('vistaPrevia debe ser true o false.', 400);
-    if (!expedientesEnabled()) return fail(res, 409, 'EXPEDIENTES_ENABLED apagado');
+    if (!expedientesEnabled())
+      return fail(res, 409, 'EXPEDIENTES_ENABLED apagado');
     const r = await ejecutarRifCompartido(svc, {
       vistaPrevia: vp !== false,
       actor: actorDe(req),
@@ -821,6 +831,9 @@ function claveDocumento(req: Request): string {
   return `doc:${claveAsegurado(b.tipoDoc, b.documento ?? b.numeroDoc) ?? 'invalido'}`;
 }
 
+// Todo lo público: sin caché, sin referrer, sin indexar.
+router.use('/publico', cabecerasPublicas);
+
 const verificarIpLimiter = rateLimit({
   windowMs: QUINCE_MIN,
   max: 10,
@@ -912,30 +925,78 @@ router.post(
 
 // ─── Público: acceso sin código (cédula/RIF + póliza o placa) ──────────────
 
-const polizaIpLimiter = rateLimit({
+const MSG_POLIZA_BLOQUEO = {
+  status: 'error',
+  success: false,
+  message: MENSAJE_DEMASIADOS_INTENTOS,
+  code: 'demasiados_intentos',
+};
+
+/** Límite que además deja rastro (solo hash) cuando bloquea. */
+function limitePoliza(opts: {
+  windowMs: number;
+  max: number;
+  skipSuccessfulRequests?: boolean;
+  keyGenerator?: (req: Request) => string;
+  tipo: string;
+}) {
+  return rateLimit({
+    windowMs: opts.windowMs,
+    max: opts.max,
+    skipSuccessfulRequests: opts.skipSuccessfulRequests,
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    ...(opts.keyGenerator ? { keyGenerator: opts.keyGenerator } : {}),
+    handler: (req, res) => {
+      logger.warn(
+        `[expedientes] acceso por póliza: bloqueado (${opts.tipo}) ip=${hashAuditoria(`ip|${req.ip ?? ''}`)}`,
+      );
+      void svc
+        .evento(null, 'acceso_poliza_bloqueado', 'asegurado_sin_codigo', {
+          limite: opts.tipo,
+          ipHash: hashAuditoria(`ip|${req.ip ?? ''}`),
+        })
+        .catch(() => undefined);
+      res.status(429).json(MSG_POLIZA_BLOQUEO);
+    },
+  });
+}
+
+/** Clave por póliza/placa: hash, para no guardar el dato en memoria y frenar el barrido de cédulas. */
+function clavePoliza(req: Request): string {
+  const b = (req.body ?? {}) as Record<string, unknown>;
+  const objetivo = normalizarPoliza(b.poliza || b.placa);
+  return objetivo
+    ? `p:${hashAuditoria(`obj|${objetivo}`)}`
+    : `p:sin:${ipKeyGenerator(req.ip ?? '')}`;
+}
+
+const polizaIpLimiter = limitePoliza({
   windowMs: QUINCE_MIN,
   max: 20,
-  standardHeaders: 'draft-7',
-  legacyHeaders: false,
-  message: MSG_ESPERA,
+  tipo: 'ip',
 });
-const polizaDocLimiter = rateLimit({
+const polizaDocLimiter = limitePoliza({
   windowMs: QUINCE_MIN,
   max: 10,
-  standardHeaders: 'draft-7',
-  legacyHeaders: false,
   keyGenerator: (req) => `poliza:${claveDocumento(req)}`,
-  message: MSG_ESPERA,
+  tipo: 'documento',
 });
 /** Solo cuentan los intentos fallidos (respuesta >= 400) por documento. */
-const polizaFallosLimiter = rateLimit({
+const polizaFallosLimiter = limitePoliza({
   windowMs: QUINCE_MIN,
   max: 5,
   skipSuccessfulRequests: true,
-  standardHeaders: 'draft-7',
-  legacyHeaders: false,
   keyGenerator: (req) => `fallo:${claveDocumento(req)}`,
-  message: MSG_ESPERA,
+  tipo: 'fallos_documento',
+});
+/** Fallos por póliza/placa aunque cambien la cédula y la IP; el bloqueo es la ventana misma. */
+const polizaObjetivoLimiter = limitePoliza({
+  windowMs: polizaBloqueoMin() * 60_000,
+  max: 5,
+  skipSuccessfulRequests: true,
+  keyGenerator: clavePoliza,
+  tipo: 'fallos_poliza',
 });
 
 /** Para que el portal sepa si ofrece la opción (flag apagado = la oculta). */
@@ -945,7 +1006,10 @@ router.get(
   h(async (_req, res) => ok(res, { habilitado: accesoPolizaEnabled() })),
 );
 
-/** Cédula/RIF + póliza o placa → token de un enlace de 60 minutos limitado a esa póliza. */
+/**
+ * Cédula/RIF + póliza o placa → sesión corta (vence a los 10 min sin actividad, tope 30) limitada
+ * a esa póliza. Todo desacierto, incluido «sin pendientes», responde el mismo 422.
+ */
 router.post(
   '/publico/acceso-poliza',
   (_req, res, next) => {
@@ -960,10 +1024,70 @@ router.post(
   polizaIpLimiter,
   polizaDocLimiter,
   polizaFallosLimiter,
+  polizaObjetivoLimiter,
   h(async (req, res) => {
     const body = accesoPolizaSchema.safeParse(req.body ?? {});
-    if (!body.success) throw new AppError(MENSAJE_DATOS_NO_COINCIDEN, 422);
-    return ok(res, await accesoPorPoliza(body.data));
+    if (!body.success)
+      throw new ErrorAcceso(MENSAJE_GENERICO_ACCESO, 422, 'datos_no_coinciden');
+    return ok(res, await accesoPorPoliza(body.data, { ip: req.ip }));
+  }),
+);
+
+// ─── Público: uso de la sesión por póliza (credencial SOLO en la cabecera) ──
+
+/** Cargas por sesión durante su vida: la clave es el hash de la sesión, la ventana el tope. */
+const sesionCargasLimiter = rateLimit({
+  windowMs: sesionTopeMin() * 60_000,
+  max: sesionMaxCargas(),
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  keyGenerator: (req) => `sesion:${hashClave(sesionDeCabecera(req))}`,
+  handler: (_req, res) => {
+    res.status(429).json(MSG_POLIZA_BLOQUEO);
+  },
+});
+
+router.get(
+  '/publico/sesion/vista',
+  publicoLimiter,
+  h(async (req, res) => {
+    const ctx = await svc.resolverSesionHeader(sesionDeCabecera(req), req.ip);
+    return ok(res, await svc.vistaSesionPoliza(ctx));
+  }),
+);
+
+router.post(
+  '/publico/sesion/upload',
+  publicoCargaLimiter,
+  sesionCargasLimiter,
+  h(async (req, res) => {
+    // Sesión inválida/vencida se rechaza antes de leer el archivo.
+    const ctx = await svc.resolverSesionHeader(sesionDeCabecera(req), req.ip);
+    let leido: Awaited<ReturnType<typeof leerMultipart>>;
+    try {
+      leido = await leerMultipart(req, {
+        maxBytes: publicoMaxMb() * 1024 * 1024,
+      });
+    } catch (err) {
+      if (err instanceof AppError && [400, 413, 415].includes(err.statusCode))
+        throw new ErrorAcceso(
+          MENSAJE_ARCHIVO_NO_VALIDO,
+          err.statusCode,
+          'archivo_no_valido',
+        );
+      throw err;
+    }
+    const tipo = tipoCampo(leido.fields);
+    return ok(res, await svc.cargaSesionPoliza(ctx, tipo, leido.file, req.ip));
+  }),
+);
+
+router.post(
+  '/publico/sesion/cerrar',
+  publicoLimiter,
+  h(async (req, res) => {
+    await svc.cerrarSesionPoliza(sesionDeCabecera(req), req.ip);
+    res.status(204).end();
   }),
 );
 
