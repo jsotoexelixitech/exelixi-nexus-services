@@ -72,10 +72,26 @@ export function normalizarPoliza(v: unknown): string {
   return alfanumerico(v).replace(/^0+/, '');
 }
 
-function normalizarDoc(v: unknown): string {
+export function normalizarDoc(v: unknown): string {
   return String(v ?? '')
     .replace(/\D/g, '')
     .replace(/^0+/, '');
+}
+
+/**
+ * Claves de los límites a partir del cuerpo YA validado (no del crudo): un campo `poliza` vacío,
+ * un `documento` de más o ceros a la izquierda no pueden cambiar la clave. null = cuerpo inválido.
+ */
+export function clavesLimiteAcceso(
+  body: unknown,
+): { doc: string; objetivo: string } | null {
+  const r = accesoPolizaSchema.safeParse(body ?? {});
+  if (!r.success) return null;
+  const d = r.data;
+  return {
+    doc: `${d.tipoDoc}${normalizarDoc(d.numeroDoc)}`,
+    objetivo: normalizarPoliza(d.poliza ?? d.placa),
+  };
 }
 
 /** «18-1-0000123956» → «•••• 3956»: lo justo para que el asegurado reconozca la suya. */

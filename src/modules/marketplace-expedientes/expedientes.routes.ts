@@ -65,6 +65,7 @@ import { leerMultipart } from './expedientes.files';
 import {
   accesoPolizaSchema,
   accesoPorPoliza,
+  clavesLimiteAcceso,
   normalizarPoliza,
 } from './expedientes.acceso-poliza';
 import { crearRouterIntegracion } from './expedientes.integracion.routes';
@@ -694,13 +695,23 @@ function limitePoliza(opts: {
   });
 }
 
+/** Claves de los límites del acceso por póliza, calculadas del cuerpo validado. */
+function clavesAcceso(req: Request) {
+  return clavesLimiteAcceso(req.body);
+}
+
 /** Clave por póliza/placa: hash, para no guardar el dato en memoria y frenar el barrido de cédulas. */
 function clavePoliza(req: Request): string {
-  const b = (req.body ?? {}) as Record<string, unknown>;
-  const objetivo = normalizarPoliza(b.poliza || b.placa);
-  return objetivo
-    ? `p:${hashAuditoria(`obj|${objetivo}`)}`
+  const c = clavesAcceso(req);
+  return c && c.objetivo
+    ? `p:${hashAuditoria(`obj|${c.objetivo}`)}`
     : `p:sin:${ipKeyGenerator(req.ip ?? '')}`;
+}
+
+/** Clave por documento normalizado (sin ceros a la izquierda); cuerpo inválido cae a la IP. */
+function claveDocPoliza(req: Request): string {
+  const c = clavesAcceso(req);
+  return c ? `doc:${c.doc}` : `doc:sin:${ipKeyGenerator(req.ip ?? '')}`;
 }
 
 const polizaIpLimiter = limitePoliza({
@@ -711,7 +722,7 @@ const polizaIpLimiter = limitePoliza({
 const polizaDocLimiter = limitePoliza({
   windowMs: QUINCE_MIN,
   max: 10,
-  keyGenerator: (req) => `poliza:${claveDocumento(req)}`,
+  keyGenerator: (req) => `poliza:${claveDocPoliza(req)}`,
   tipo: 'documento',
 });
 /** Solo cuentan los intentos fallidos (respuesta >= 400) por documento. */
@@ -719,7 +730,7 @@ const polizaFallosLimiter = limitePoliza({
   windowMs: QUINCE_MIN,
   max: 5,
   skipSuccessfulRequests: true,
-  keyGenerator: (req) => `fallo:${claveDocumento(req)}`,
+  keyGenerator: (req) => `fallo:${claveDocPoliza(req)}`,
   tipo: 'fallos_documento',
 });
 /** Fallos por póliza/placa aunque cambien la cédula y la IP; el bloqueo es la ventana misma. */

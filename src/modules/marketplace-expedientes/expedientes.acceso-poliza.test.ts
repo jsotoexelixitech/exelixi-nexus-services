@@ -293,6 +293,50 @@ describe('acceso sin código: cédula/RIF + póliza o placa (sesión)', () => {
     expect(bloqueo).toBeTruthy();
   });
 
+  it('429 por placa aunque se envíe un campo poliza vacío (no salta el límite)', async () => {
+    await expediente({
+      aseguradoKey: 'V30013330',
+      snapshot: { vehiculo: { placa: 'ZQ777XW' } },
+    });
+    for (let i = 0; i < 5; i++) {
+      const r = await pedir({
+        tipoDoc: 'V',
+        numeroDoc: String(41000000 + i),
+        poliza: i % 2 ? ' ' : [],
+        placa: 'ZQ777XW',
+      });
+      expect(r.status).toBe(422);
+    }
+    const r6 = await pedir({
+      tipoDoc: 'V',
+      numeroDoc: '30013330',
+      poliza: ' ',
+      placa: 'zq-777-xw',
+    });
+    expect(r6.status).toBe(429);
+  });
+
+  it('429 por documento aunque se envíe un campo documento de más o ceros a la izquierda', async () => {
+    await expediente({ aseguradoKey: 'V30014440', cnpoliza: 'POL-DOC-2' });
+    const variantes = ['30014440', '030014440', '0030014440', '30.014.440', '0030014440'];
+    for (let i = 0; i < 5; i++) {
+      const r = await pedir({
+        tipoDoc: 'V',
+        numeroDoc: variantes[i],
+        documento: String(900000 + i),
+        poliza: `MAL-ZERO-${i}-XYZ`,
+      });
+      expect(r.status).toBe(422);
+    }
+    const r6 = await pedir({
+      tipoDoc: 'V',
+      numeroDoc: '00030014440',
+      documento: '777777',
+      poliza: 'POL-DOC-2',
+    });
+    expect(r6.status).toBe(429);
+  });
+
   it('429 por IP', async () => {
     const ip = '10.9.9.9';
     let ultimo = 0;
