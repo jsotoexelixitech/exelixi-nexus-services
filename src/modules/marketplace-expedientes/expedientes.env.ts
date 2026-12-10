@@ -167,3 +167,42 @@ export function ocrCanalEscrituraHabilitada(): boolean {
 
 export const MENSAJE_OCR_CANAL_SOLO_LECTURA =
   'La configuración de OCR por canal está en solo lectura en este ambiente. Los cambios se solicitan al equipo de Exélixi.';
+
+/** Entero de una variable dentro de [min, max]; vacío o inválido = `def`. */
+function entero(name: string, def: number, min: number, max: number): number {
+  const raw = String(process.env[name] ?? '').trim();
+  const n = Number(raw);
+  if (raw === '' || !Number.isFinite(n)) return def;
+  return Math.min(max, Math.max(min, Math.floor(n)));
+}
+// ─── Sesión del acceso sin código (cédula + póliza/placa) ───────────────────
+
+/** Minutos sin actividad tras los que la sesión vence (def. 10, rango 5-15). */
+export function sesionInactividadMin(): number {
+  return entero('EXPEDIENTES_SESION_INACTIVIDAD_MIN', 10, 5, 15);
+}
+
+/** Tope absoluto de la sesión, con o sin actividad (def. 30, rango 10-60). */
+export function sesionTopeMin(): number {
+  return entero('EXPEDIENTES_SESION_TOPE_MIN', 30, 10, 60);
+}
+
+/** Cargas permitidas por sesión durante su vida (def. 10, rango 3-50). */
+export function sesionMaxCargas(): number {
+  return entero('EXPEDIENTES_SESION_MAX_CARGAS', 10, 3, 50);
+}
+
+/** Tamaño máximo de un archivo subido por la página pública, en MB (def. 10, rango 1-25). */
+export function publicoMaxMb(): number {
+  return entero('EXPEDIENTES_PUBLICO_MAX_MB', 10, 1, 25);
+}
+
+/** Minutos de bloqueo (ventana de fallos) por póliza/placa (def. 15, rango 5-120). */
+export function polizaBloqueoMin(): number {
+  return entero('EXPEDIENTES_POLIZA_BLOQUEO_MIN', 15, 5, 120);
+}
+
+/** Secreto de los hash de auditoría y de las claves de límite. null = no configurado. */
+export function otpSecretConfigurado(): string | null {
+  return String(process.env.EXPEDIENTES_OTP_SECRET ?? '').trim() || null;
+}

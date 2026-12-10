@@ -113,6 +113,7 @@ export const CORS_ALLOWED_HEADERS: string[] = [
   'Origin',
   'Cache-Control',
   'Pragma',
+  'X-Expediente-Sesion',
 ];
 
 export const CORS_ALLOWED_METHODS: string[] = [

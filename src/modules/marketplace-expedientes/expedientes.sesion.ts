@@ -18,7 +18,11 @@ export type CodigoAcceso =
   | 'enlace_usado'
   | 'enlace_vencido'
   | 'enlace_revocado'
-  | 'sesion_vencida';
+  | 'sesion_vencida'
+  | 'datos_no_coinciden'
+  | 'tipo_no_pendiente'
+  | 'archivo_no_valido'
+  | 'demasiados_intentos';
 
 /** Error del acceso público con `code` estable para el portal (el texto puede cambiar). */
 export class ErrorAcceso extends AppError {

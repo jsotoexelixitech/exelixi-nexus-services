@@ -22,12 +22,12 @@ vi.mock('../portal/portal-admin.middleware', () => ({
 import prisma from '../../config/prisma';
 import logger from '../../utils/logger';
 import router from './expedientes.routes';
+import { createHash } from 'crypto';
 import {
   MENSAJE_DATOS_NO_COINCIDEN,
-  maskPolizaAcceso,
+  maskPolizaSesion,
   PROPOSITO_POLIZA,
 } from './expedientes.acceso-poliza';
-import { MENSAJE_SIN_PENDIENTES } from './expedientes.acceso';
 
 const db = prisma as any;
 const app = express();
@@ -64,10 +64,12 @@ beforeEach(() => {
 });
 afterEach(() => {
   delete process.env.EXPEDIENTES_ACCESO_POLIZA;
+  delete process.env.EXPEDIENTES_ENTORNO;
+  delete process.env.EXPEDIENTES_OTP_SECRET;
 });
 
-describe('acceso sin código: cédula/RIF + póliza o placa', () => {
-  it('coincide por póliza: enlace de 60 min solo de ESA póliza, marcado sin código', async () => {
+describe('acceso sin código: cédula/RIF + póliza o placa (sesión)', () => {
+  it('coincide por póliza: sesión opaca solo de ESA póliza, solo hash en la BD, respuesta mínima', async () => {
     const e1 = await expediente({
       aseguradoKey: 'V30001111',
       aseguradoTipoDoc: 'V',
@@ -84,30 +86,38 @@ describe('acceso sin código: cédula/RIF + póliza o placa', () => {
       poliza: '18-1-0000123956',
     });
     expect(r.status).toBe(200);
-    expect(r.body.data.token).toMatch(/^[\w-]{20,}$/);
-    expect(r.body.data.polizas).toEqual(['18-1-0…956']);
-    expect(r.body.data.pendientes.length).toBeGreaterThan(0);
-    // Sin nombre, correo ni teléfono.
-    expect(JSON.stringify(r.body)).not.toMatch(/María|maria@|30001111/);
+    expect(Object.keys(r.body.data).sort()).toEqual([
+      'expiraEn',
+      'inactividadMin',
+      'sesion',
+    ]);
+    expect(r.body.data.sesion).toHaveLength(43);
+    expect(r.body.data.inactividadMin).toBe(10);
+    // Sin lista de pólizas, pendientes, nombre, correo ni cédula.
+    expect(JSON.stringify(r.body)).not.toMatch(
+      /María|maria@|30001111|123956|polizas|pendientes/,
+    );
 
     const enlace = (await db.mktExpedienteEnlace.findMany({}))[0];
     expect(enlace.proposito).toBe(PROPOSITO_POLIZA);
     expect(enlace.expedienteIds).toEqual([e1.id]);
+    // En la BD solo queda el hash del token.
+    expect(enlace.tokenHash).toBe(
+      createHash('sha256').update(r.body.data.sesion).digest('hex'),
+    );
+    expect(enlace.tokenHash).not.toBe(r.body.data.sesion);
+    expect(enlace.ultimoAccesoEn).toBeInstanceOf(Date);
     const min = (enlace.expiraEn.getTime() - Date.now()) / 60_000;
-    expect(min).toBeGreaterThan(58);
-    expect(min).toBeLessThanOrEqual(60);
+    expect(min).toBeGreaterThan(28);
+    expect(min).toBeLessThanOrEqual(30);
+
     const ev = (await db.mktExpedienteEvento.findMany({})).find(
       (x: any) => x.tipo === 'acceso_poliza_validado',
     );
     expect(ev.actor).toBe('asegurado_sin_codigo');
     expect(ev.detalle.origen).toBe('sin_codigo');
-
-    // El enlace sirve en la vista pública y solo muestra esa póliza.
-    const vista = await request(app).get(
-      `/api/expedientes/publico/${r.body.data.token}`,
-    );
-    expect(vista.status).toBe(200);
-    expect(JSON.stringify(vista.body)).not.toMatch(/999111/);
+    expect(ev.detalle.ipHash).toMatch(/^[0-9a-f]{16}$/);
+    expect(JSON.stringify(ev.detalle)).not.toMatch(/30001111|123956|10\.1\./);
   });
 
   it('coincide por póliza con formato distinto (sin guiones, minúsculas, ceros)', async () => {
@@ -155,51 +165,59 @@ describe('acceso sin código: cédula/RIF + póliza o placa', () => {
     expect(r.status).toBe(422);
   });
 
-  it('no coincide: mismo error genérico sin decir qué dato falló', async () => {
-    await expediente({ aseguradoKey: 'V30005555', cnpoliza: 'POL-AAA-111' });
-    const cedulaMal = await pedir({
-      tipoDoc: 'V',
-      numeroDoc: '90000005',
-      poliza: 'POL-AAA-111',
+  it('mismo 422 y mismo cuerpo: cédula inexistente, póliza ajena, placa ajena y sin pendientes', async () => {
+    await expediente({
+      aseguradoKey: 'V30005555',
+      cnpoliza: 'POL-AAA-111',
+      snapshot: { vehiculo: { placa: 'ZZ111AA' } },
     });
-    const polizaMal = await pedir({
-      tipoDoc: 'V',
-      numeroDoc: '30005555',
-      poliza: 'POL-ZZZ-999',
+    await expediente({
+      aseguradoKey: 'V30007777',
+      cnpoliza: 'POL-OK-777',
+      estadoDocumental: 'completo',
     });
-    const inexistente = await pedir({
+    const casos = [
+      { tipoDoc: 'V', numeroDoc: '30005555', poliza: 'POL-ZZZ-901' }, // póliza ajena
+      { tipoDoc: 'V', numeroDoc: '90000005', poliza: 'POL-AAA-111' }, // cédula ajena
+      { tipoDoc: 'V', numeroDoc: '50000005', poliza: 'NADA-902' }, // inexistente
+      { tipoDoc: 'V', numeroDoc: '30005555', placa: 'XX999YY' }, // placa ajena
+      { tipoDoc: 'V', numeroDoc: '30007777', poliza: 'POL-OK-777' }, // sin pendientes
+    ];
+    const respuestas = [];
+    for (const c of casos) respuestas.push(await pedir(c));
+    for (const r of respuestas) {
+      expect(r.status).toBe(422);
+      expect(r.body).toEqual(respuestas[0].body);
+    }
+    expect(respuestas[0].body.message).toBe(MENSAJE_DATOS_NO_COINCIDEN);
+    expect(respuestas[0].body.code).toBe('datos_no_coinciden');
+    expect(await db.mktExpedienteEnlace.findMany({})).toHaveLength(0);
+  });
+
+  it('los fallos quedan como evento solo con hash (sin cédula ni póliza)', async () => {
+    await pedir({ tipoDoc: 'V', numeroDoc: '30050505', poliza: 'POL-LOG-903' });
+    const ev = (await db.mktExpedienteEvento.findMany({})).find(
+      (x: any) => x.tipo === 'acceso_poliza_fallido',
+    );
+    expect(ev).toBeTruthy();
+    expect(ev.expedienteId).toBeNull();
+    expect(ev.detalle.docHash).toMatch(/^[0-9a-f]{16}$/);
+    expect(ev.detalle.objetivoHash).toMatch(/^[0-9a-f]{16}$/);
+    expect(JSON.stringify(ev)).not.toMatch(/30050505|POL-LOG/);
+  });
+
+  it('sin póliza ni placa, o con las dos: mismo error genérico', async () => {
+    const a = await pedir({ tipoDoc: 'V', numeroDoc: '30006666' });
+    const b = await pedir({
       tipoDoc: 'V',
-      numeroDoc: '50000005',
-      poliza: 'NADA-1',
+      numeroDoc: '30006667',
+      poliza: 'POL-DOS-904',
+      placa: 'AB123CD',
     });
-    for (const r of [cedulaMal, polizaMal, inexistente]) {
+    for (const r of [a, b]) {
       expect(r.status).toBe(422);
       expect(r.body.message).toBe(MENSAJE_DATOS_NO_COINCIDEN);
     }
-    expect(db.mktExpedienteEnlace.findMany).toBeDefined();
-    expect(await db.mktExpedienteEnlace.findMany({})).toHaveLength(0);
-  });
-
-  it('sin póliza ni placa: mismo error genérico', async () => {
-    const r = await pedir({ tipoDoc: 'V', numeroDoc: '30006666' });
-    expect(r.status).toBe(422);
-    expect(r.body.message).toBe(MENSAJE_DATOS_NO_COINCIDEN);
-  });
-
-  it('coincide pero sin documentos pendientes o excluida: no crea enlace', async () => {
-    await expediente({
-      aseguradoKey: 'V30007777',
-      cnpoliza: 'POL-OK-1',
-      estadoDocumental: 'completo',
-    });
-    const r = await pedir({
-      tipoDoc: 'V',
-      numeroDoc: '30007777',
-      poliza: 'POL-OK-1',
-    });
-    expect(r.status).toBe(409);
-    expect(r.body.message).toBe(MENSAJE_SIN_PENDIENTES);
-    expect(await db.mktExpedienteEnlace.findMany({})).toHaveLength(0);
   });
 
   it('la cédula del tomador (snapshot) también vale', async () => {
@@ -218,11 +236,11 @@ describe('acceso sin código: cédula/RIF + póliza o placa', () => {
 
   it('flag apagado: 404 y estado deshabilitado', async () => {
     delete process.env.EXPEDIENTES_ACCESO_POLIZA;
-    await expediente({ aseguradoKey: 'V30009999', cnpoliza: 'POL-OK-1' });
+    await expediente({ aseguradoKey: 'V30009999', cnpoliza: 'POL-OFF-1' });
     const r = await pedir({
       tipoDoc: 'V',
       numeroDoc: '30009999',
-      poliza: 'POL-OK-1',
+      poliza: 'POL-OFF-1',
     });
     expect(r.status).toBe(404);
     const est = await request(app).get(`${URL}/estado`);
@@ -232,30 +250,59 @@ describe('acceso sin código: cédula/RIF + póliza o placa', () => {
     expect(est2.body.data.habilitado).toBe(true);
   });
 
-  it('límite de fallidos por documento (5) aunque cambie la IP', async () => {
-    await expediente({ aseguradoKey: 'V30011110', cnpoliza: 'POL-OK-1' });
+  it('429 al sexto fallo por documento aunque cambie la IP', async () => {
+    await expediente({ aseguradoKey: 'V30011110', cnpoliza: 'POL-DOC-1' });
     for (let i = 0; i < 5; i++) {
       const r = await pedir({
         tipoDoc: 'V',
         numeroDoc: '30011110',
-        poliza: `MAL-${i}-XYZ`,
+        poliza: `MAL-DOC-${i}-XYZ`,
       });
       expect(r.status).toBe(422);
     }
     const bloqueado = await pedir({
       tipoDoc: 'V',
       numeroDoc: '30011110',
-      poliza: 'POL-OK-1',
+      poliza: 'POL-DOC-1',
     });
     expect(bloqueado.status).toBe(429);
+    expect(bloqueado.body.code).toBe('demasiados_intentos');
   });
 
-  it('límite por IP', async () => {
+  it('429 al sexto fallo por póliza/placa variando la cédula y la IP', async () => {
+    await expediente({ aseguradoKey: 'V30012220', cnpoliza: 'POL-OBJ-1' });
+    for (let i = 0; i < 5; i++) {
+      const r = await pedir({
+        tipoDoc: 'V',
+        numeroDoc: String(40000000 + i),
+        poliza: 'POL-OBJ-1',
+      });
+      expect(r.status).toBe(422);
+    }
+    // Aunque ahora venga la cédula correcta desde otra IP, la póliza está bloqueada.
+    const r6 = await pedir({
+      tipoDoc: 'V',
+      numeroDoc: '30012220',
+      poliza: 'pol-obj-1',
+    });
+    expect(r6.status).toBe(429);
+    expect(r6.body.code).toBe('demasiados_intentos');
+    const bloqueo = (await db.mktExpedienteEvento.findMany({})).find(
+      (x: any) => x.tipo === 'acceso_poliza_bloqueado',
+    );
+    expect(bloqueo).toBeTruthy();
+  });
+
+  it('429 por IP', async () => {
     const ip = '10.9.9.9';
     let ultimo = 0;
     for (let i = 0; i < 21; i++) {
       const r = await pedir(
-        { tipoDoc: 'V', numeroDoc: String(20000000 + i), poliza: 'NADA-1' },
+        {
+          tipoDoc: 'V',
+          numeroDoc: String(20000000 + i),
+          poliza: `IP-${i}-NADA`,
+        },
         ip,
       );
       ultimo = r.status;
@@ -263,25 +310,48 @@ describe('acceso sin código: cédula/RIF + póliza o placa', () => {
     expect(ultimo).toBe(429);
   });
 
-  it('máscara de póliza', () => {
-    expect(maskPolizaAcceso('18-1-0000123956')).toBe('18-1-0…956');
-    expect(maskPolizaAcceso('ABC1234')).toBe('…234');
+  it('una sola sesión viva por póliza: la anterior se revoca', async () => {
+    await expediente({ aseguradoKey: 'V30013330', cnpoliza: 'POL-REV-1' });
+    const datos = { tipoDoc: 'V', numeroDoc: '30013330', poliza: 'POL-REV-1' };
+    const a = await pedir(datos);
+    const b = await pedir(datos);
+    expect(a.status).toBe(200);
+    expect(b.status).toBe(200);
+    expect(a.body.data.sesion).not.toBe(b.body.data.sesion);
+    const filas = await db.mktExpedienteEnlace.findMany({});
+    expect(filas).toHaveLength(2);
+    expect(filas.filter((f: any) => f.revocadoEn).length).toBe(1);
+    const vieja = await request(app)
+      .get('/api/expedientes/publico/sesion/vista')
+      .set('X-Expediente-Sesion', a.body.data.sesion);
+    expect(vieja.status).toBe(401);
+    const nueva = await request(app)
+      .get('/api/expedientes/publico/sesion/vista')
+      .set('X-Expediente-Sesion', b.body.data.sesion);
+    expect(nueva.status).toBe(200);
   });
 
-  it('subir con ese enlace deja actor asegurado_sin_codigo', async () => {
-    const { expedientesService } = await import('./expedientes.service');
-    await expediente({
-      aseguradoKey: 'V30014443',
-      cnpoliza: 'POL-UP-1',
-    });
+  it('en producción sin EXPEDIENTES_OTP_SECRET responde 503 y no abre sesión', async () => {
+    process.env.EXPEDIENTES_ENTORNO = 'produccion';
+    await expediente({ aseguradoKey: 'V30015550', cnpoliza: 'POL-SEC-1' });
     const r = await pedir({
       tipoDoc: 'V',
-      numeroDoc: '30014443',
-      poliza: 'POL-UP-1',
+      numeroDoc: '30015550',
+      poliza: 'POL-SEC-1',
     });
-    const { enlace } = await expedientesService.resolverEnlace(
-      r.body.data.token,
-    );
-    expect(enlace.proposito).toBe(PROPOSITO_POLIZA);
+    expect(r.status).toBe(503);
+    expect(await db.mktExpedienteEnlace.findMany({})).toHaveLength(0);
+    process.env.EXPEDIENTES_OTP_SECRET = 'secreto-de-prueba-largo';
+    const ok = await pedir({
+      tipoDoc: 'V',
+      numeroDoc: '30015550',
+      poliza: 'POL-SEC-1',
+    });
+    expect(ok.status).toBe(200);
+  });
+
+  it('máscara de póliza: solo los últimos 4', () => {
+    expect(maskPolizaSesion('18-1-0000123956')).toBe('•••• 3956');
+    expect(maskPolizaSesion('ab')).toBe('•••• AB');
   });
 });

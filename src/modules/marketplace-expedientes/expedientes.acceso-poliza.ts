@@ -1,37 +1,44 @@
 /**
  * Acceso del asegurado SIN código al correo: cédula/RIF + número de póliza (o placa en RCV).
  * Alternativa a expedientes.acceso.ts (cédula + código), que se mantiene. Flag
- * EXPEDIENTES_ACCESO_POLIZA (apagado por defecto). Si la cédula/RIF es la del asegurado o la
- * del tomador del expediente y coincide la póliza (o la placa del vehículo guardada en
- * snapshot.vehiculo.placa), se crea un enlace de 60 minutos (proposito `carga_documental_poliza`,
- * lo que permite distinguirlo del acceso con código) limitado a ESA póliza. Cualquier desacierto
- * responde el mismo error genérico. Sin datos personales en logs ni en la respuesta.
+ * EXPEDIENTES_ACCESO_POLIZA (apagado por defecto). Si la cédula/RIF es la del asegurado o la del
+ * tomador del expediente y coincide la póliza (o la placa guardada en snapshot.vehiculo.placa),
+ * se abre una SESIÓN: una fila de mkt_expediente_enlace (proposito `carga_documental_poliza`)
+ * limitada a los expedientes de ESA póliza, con token aleatorio guardado solo como hash. La
+ * sesión vence a los EXPEDIENTES_SESION_INACTIVIDAD_MIN sin actividad (se renueva con cada uso)
+ * y a los EXPEDIENTES_SESION_TOPE_MIN en todo caso; se puede revocar. Cualquier desacierto
+ * (incluido «sin pendientes») responde el mismo error genérico. Sin datos personales en logs,
+ * respuestas ni eventos (solo hash HMAC).
  */
-import type { MktExpediente } from '@prisma/client';
+import type { MktExpediente, Prisma } from '@prisma/client';
 import { z } from 'zod';
 import prisma from '../../config/prisma';
 import logger from '../../utils/logger';
 import { AppError } from '../../utils/app-error';
-import {
-  areasEnAlcance,
-  esPendiente,
-  requisitoLabel,
-  requisitosAplicables,
-} from './expedientes.domain';
+import { areasEnAlcance } from './expedientes.domain';
 import { expedientesService as svc } from './expedientes.service';
 import {
   claveAsegurado,
   conPendientes,
-  ENLACE_CEDULA_MINUTOS,
-  MENSAJE_SIN_PENDIENTES,
   verificarIdentidadSchema,
   documentoSchema,
 } from './expedientes.acceso';
+import {
+  expedientesEsProduccion,
+  otpSecretConfigurado,
+  sesionInactividadMin,
+  sesionTopeMin,
+} from './expedientes.env';
+import { generarToken } from './expedientes.files';
+import { ErrorAcceso } from './expedientes.sesion';
+import {
+  hashAuditoria,
+  MENSAJE_GENERICO_ACCESO,
+} from './expedientes.seguridad';
 
 export const PROPOSITO_POLIZA = 'carga_documental_poliza';
 export const ACTOR_SIN_CODIGO = 'asegurado_sin_codigo';
-export const MENSAJE_DATOS_NO_COINCIDEN =
-  'Los datos no coinciden con una póliza con documentos pendientes. Verifique e intente de nuevo.';
+export const MENSAJE_DATOS_NO_COINCIDEN = MENSAJE_GENERICO_ACCESO;
 
 const alfanumerico = (v: unknown) =>
   String(v ?? '')
@@ -55,7 +62,8 @@ export const accesoPolizaSchema = verificarIdentidadSchema
       z.string().min(4).max(12).optional(),
     ),
   })
-  .refine((b) => b.poliza || b.placa, {
+  // Póliza o placa, nunca las dos ni ninguna.
+  .refine((b) => !!b.poliza !== !!b.placa, {
     message: 'Indique el número de póliza o la placa.',
   });
 
@@ -70,11 +78,10 @@ function normalizarDoc(v: unknown): string {
     .replace(/^0+/, '');
 }
 
-/** «18-1-0000123956» → «18-1-0…956»: lo justo para que el asegurado reconozca la suya. */
-export function maskPolizaAcceso(v: string): string {
-  const s = String(v ?? '').trim();
-  if (s.length <= 8) return `…${s.slice(-3)}`;
-  return `${s.slice(0, 6)}…${s.slice(-3)}`;
+/** «18-1-0000123956» → «•••• 3956»: lo justo para que el asegurado reconozca la suya. */
+export function maskPolizaSesion(v: unknown): string {
+  const t = alfanumerico(v);
+  return t ? `•••• ${t.slice(-4)}` : '••••';
 }
 
 function rec(v: unknown): Record<string, unknown> {
@@ -107,18 +114,50 @@ function docCoincide(e: MktExpediente, tipoDoc: string, numero: string) {
 }
 
 export interface AccesoPolizaResultado {
-  token: string;
+  /** Credencial opaca: viaja solo en la cabecera X-Expediente-Sesion. */
+  sesion: string;
   expiraEn: Date;
-  polizas: string[];
-  pendientes: string[];
+  inactividadMin: number;
+}
+
+function mismoConjunto(a: unknown, b: number[]): boolean {
+  const x = (Array.isArray(a) ? a : []).map(Number).sort((m, n) => m - n);
+  return x.length === b.length && x.every((v, i) => v === b[i]);
 }
 
 export async function accesoPorPoliza(
   b: z.infer<typeof accesoPolizaSchema>,
+  ctx: { ip?: string } = {},
 ): Promise<AccesoPolizaResultado> {
-  const noCoincide = () => new AppError(MENSAJE_DATOS_NO_COINCIDEN, 422);
+  // Sin secreto propio los hash de auditoría no se pueden correlacionar entre reinicios.
+  if (expedientesEsProduccion() && !otpSecretConfigurado()) {
+    logger.error(
+      '[expedientes] acceso por póliza: falta EXPEDIENTES_OTP_SECRET',
+    );
+    throw new AppError('Servicio no disponible por ahora.', 503);
+  }
+  const poliza = b.poliza ? normalizarPoliza(b.poliza) : '';
+  const placa = b.placa ? normalizarPoliza(b.placa) : '';
+  const huella = {
+    ipHash: hashAuditoria(`ip|${ctx.ip ?? ''}`),
+    docHash: hashAuditoria(`doc|${b.tipoDoc}|${normalizarDoc(b.numeroDoc)}`),
+    objetivoHash: hashAuditoria(`obj|${poliza || placa}`),
+    via: placa && !poliza ? 'placa' : 'poliza',
+  };
+  const noCoincide = async (motivo: 'sin_coincidencia' | 'sin_pendientes') => {
+    // Evento técnico sin expediente: solo hash. El motivo real queda aquí, nunca en la respuesta.
+    await svc
+      .evento(null, 'acceso_poliza_fallido', ACTOR_SIN_CODIGO, {
+        ...huella,
+        motivo,
+      })
+      .catch(() => undefined);
+    logger.info(`[expedientes] acceso por póliza: ${motivo}`);
+    return new ErrorAcceso(MENSAJE_GENERICO_ACCESO, 422, 'datos_no_coinciden');
+  };
+
   const key = claveAsegurado(b.tipoDoc, b.numeroDoc);
-  if (!key) throw noCoincide();
+  if (!key) throw await noCoincide('sin_coincidencia');
 
   // Con y sin ceros a la izquierda en el número de documento.
   const llaves = [
@@ -141,8 +180,6 @@ export async function accesoPorPoliza(
     }
   }
 
-  const placa = b.placa ? normalizarPoliza(b.placa) : '';
-  const poliza = b.poliza ? normalizarPoliza(b.poliza) : '';
   const coinciden = [...candidatos.values()].filter((e) => {
     if (!docCoincide(e, b.tipoDoc, b.numeroDoc)) return false;
     if (poliza && normalizarPoliza(e.cnpoliza) === poliza) return true;
@@ -152,10 +189,7 @@ export async function accesoPorPoliza(
     }
     return false;
   });
-  if (!coinciden.length) {
-    logger.info('[expedientes] acceso por póliza: sin coincidencia');
-    throw noCoincide();
-  }
+  if (!coinciden.length) throw await noCoincide('sin_coincidencia');
 
   const config = await svc.getConfig();
   const areas: string[] = areasEnAlcance(config.alcance);
@@ -165,44 +199,54 @@ export async function accesoPorPoliza(
     ),
     config,
   );
-  if (!exps.length) {
-    logger.info('[expedientes] acceso por póliza: sin documentos pendientes');
-    throw new AppError(MENSAJE_SIN_PENDIENTES, 409);
-  }
+  // Sin pendientes responde IGUAL que «no coincide»: de lo contrario confirmaría que la póliza existe.
+  if (!exps.length) throw await noCoincide('sin_pendientes');
 
-  // Un enlace pertenece a un solo asegurado: los de la misma clave que el primero.
+  // La sesión es de UNA póliza: los expedientes que coincidieron, del mismo asegurado.
   const dueno = exps[0].aseguradoKey;
   const lote = exps.filter((e) => e.aseguradoKey === dueno);
-  const reqs = await prisma.mktExpedienteRequisito.findMany({
-    where: { expedienteId: { in: lote.map((e) => e.id) } },
-  });
-  const pendientes = new Set<string>();
-  for (const e of lote) {
-    for (const t of requisitosAplicables(e.producto, config)) {
-      const estado =
-        reqs.find((r) => r.expedienteId === e.id && r.tipo === t)?.estado ??
-        'faltante'; // rama QA: sin estadoSinFila (igual que expedientes.acceso.ts)
-      if (esPendiente(estado)) pendientes.add(requisitoLabel(t));
-    }
-  }
+  const ids = lote.map((e) => e.id).sort((m, n) => m - n);
 
-  const link = await svc.crearEnlace(
-    dueno,
-    lote.map((e) => e.id),
-    { minutos: ENLACE_CEDULA_MINUTOS, proposito: PROPOSITO_POLIZA },
-  );
+  const { token, hash } = generarToken();
+  const ahora = new Date();
+  const expiraEn = new Date(ahora.getTime() + sesionTopeMin() * 60_000);
+  const enlace = await prisma.$transaction(async (tx) => {
+    // Una sola sesión viva por póliza: la anterior se revoca.
+    const previas = await tx.mktExpedienteEnlace.findMany({
+      where: {
+        proposito: PROPOSITO_POLIZA,
+        aseguradoKey: dueno,
+        revocadoEn: null,
+        usadoEn: null,
+      },
+    });
+    const mismas = previas.filter((p) => mismoConjunto(p.expedienteIds, ids));
+    if (mismas.length) {
+      await tx.mktExpedienteEnlace.updateMany({
+        where: { id: { in: mismas.map((p) => p.id) } },
+        data: { revocadoEn: ahora },
+      });
+    }
+    return tx.mktExpedienteEnlace.create({
+      data: {
+        tokenHash: hash,
+        proposito: PROPOSITO_POLIZA,
+        aseguradoKey: dueno,
+        expedienteIds: ids as unknown as Prisma.InputJsonValue,
+        expiraEn,
+        ultimoAccesoEn: ahora,
+      },
+    });
+  });
   for (const e of lote) {
     await svc.evento(e.id, 'acceso_poliza_validado', ACTOR_SIN_CODIGO, {
+      ...huella,
       origen: 'sin_codigo',
-      via: placa && !poliza ? 'placa' : 'poliza',
-      vigenciaMinutos: ENLACE_CEDULA_MINUTOS,
+      enlaceId: enlace.id,
+      inactividadMin: sesionInactividadMin(),
+      topeMin: sesionTopeMin(),
     });
   }
-  logger.info('[expedientes] acceso por póliza: validado');
-  return {
-    token: link.token,
-    expiraEn: link.expiraEn,
-    polizas: lote.map((e) => maskPolizaAcceso(e.cnpoliza)),
-    pendientes: [...pendientes],
-  };
+  logger.info('[expedientes] acceso por póliza: sesión abierta');
+  return { sesion: token, expiraEn, inactividadMin: sesionInactividadMin() };
 }
