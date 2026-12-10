@@ -3367,7 +3367,7 @@ export class ExpedientesService {
     aseguradoKeyValue: string | null,
     expedienteIds: number[],
     /** Vigencia corta en minutos (acceso por cédula); sin ella, EXPEDIENTES_LINK_DIAS. */
-    opts: { minutos?: number } = {},
+    opts: { minutos?: number; proposito?: string } = {},
   ) {
     const { token, hash } = generarToken();
     const expiraEn = new Date(
@@ -3377,7 +3377,7 @@ export class ExpedientesService {
     await prisma.mktExpedienteEnlace.create({
       data: {
         tokenHash: hash,
-        proposito: 'carga_documental',
+        proposito: opts.proposito ?? 'carga_documental',
         aseguradoKey: aseguradoKeyValue,
         expedienteIds: expedienteIds as unknown as Prisma.InputJsonValue,
         expiraEn,
@@ -3398,7 +3398,10 @@ export class ExpedientesService {
   private enlaceVigente(
     enlace: MktExpedienteEnlace | null,
   ): MktExpedienteEnlace {
-    if (!enlace || enlace.proposito !== 'carga_documental') {
+    if (
+      !enlace ||
+      !['carga_documental', 'carga_documental_poliza'].includes(enlace.proposito)
+    ) {
       throw new ErrorAcceso('Enlace no válido.', 404, 'enlace_invalido');
     }
     if (enlace.revocadoEn)
@@ -3601,7 +3604,10 @@ export class ExpedientesService {
       tipo,
       file,
       origen: 'publico',
-      actor: 'asegurado',
+      actor:
+        enlace.proposito === 'carga_documental_poliza'
+          ? 'asegurado_sin_codigo'
+          : 'asegurado',
       analizarDespues: true,
     });
 
