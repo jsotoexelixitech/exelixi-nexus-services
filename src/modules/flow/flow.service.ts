@@ -927,7 +927,9 @@ export async function getSession(sid: string, conTokens = false) {
   const s = await loadSession(sid);
   if (!s) return null;
   const resp = formatSessionResponse(s, conTokens);
-  return { ...resp, data: await conViewUrl(resp.data) };
+  // Solo se firma con clave de sesion probada (conTokens): file.url lo escribe el cliente y firmarlo
+  // con solo el sid seria un oraculo de firmas de archivos ajenos.
+  return { ...resp, data: conTokens ? await conViewUrl(resp.data) : resp.data };
 }
 
 /** Datos y cadena de módulos de la sesión original (mesa técnica: cobro RCV / patrimoniales). */
