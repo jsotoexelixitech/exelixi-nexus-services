@@ -8,6 +8,7 @@ import {
 } from './config/cors';
 import helmet from 'helmet';
 import morgan from 'morgan';
+import { enmascararUrl } from './utils/mask-url';
 import compression from 'compression';
 import cookieParser from 'cookie-parser';
 import rateLimit from 'express-rate-limit';
@@ -44,7 +45,12 @@ const app = express();
 app.set('etag', false);
 
 // --- Request Context & Correlation ---
-app.set('trust proxy', 1); // Confiar en el proxy inverso (Nginx, PM2, etc.)
+// Saltos de proxy confiables (EXPRESS_TRUST_PROXY, def. 1): de esto depende la IP de los límites.
+const trustProxyRaw = String(process.env.EXPRESS_TRUST_PROXY ?? '1').trim();
+app.set(
+  'trust proxy',
+  /^[0-9]+$/.test(trustProxyRaw) ? Number(trustProxyRaw) : trustProxyRaw,
+);
 app.use(requestIdMiddleware);
 app.use(requestLogger);
 
@@ -119,6 +125,10 @@ app.put(
   express.json({ limit: '2mb' }),
 );
 app.use(express.json({ limit: '1mb' }));
+// Sin credenciales en el log: el token del enlace público y ?t= salen enmascarados.
+morgan.token('url', (req) =>
+  enmascararUrl((req as { originalUrl?: string }).originalUrl || req.url || ''),
+);
 app.use(morgan('dev'));
 
 // Rate Limiting

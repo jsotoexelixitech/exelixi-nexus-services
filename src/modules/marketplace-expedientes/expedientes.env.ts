@@ -15,6 +15,15 @@ export function expedientesEnabled(): boolean {
   return flag('EXPEDIENTES_ENABLED');
 }
 
+/**
+ * EXPEDIENTES_ACCESO_POLIZA=true (apagada por defecto): acceso del asegurado a /expediente SIN
+ * código al correo, con cédula/RIF + número de póliza (o placa en RCV). Requiere EXPEDIENTES_ENABLED.
+ * Apagada: POST /publico/acceso-poliza responde 404 y el portal oculta la opción.
+ */
+export function accesoPolizaEnabled(): boolean {
+  return expedientesEnabled() && flag('EXPEDIENTES_ACCESO_POLIZA');
+}
+
 export function expedientesJobsEnabled(): boolean {
   return expedientesEnabled() && flag('EXPEDIENTES_JOBS_ENABLED');
 }
@@ -95,6 +104,30 @@ export function publicBaseUrl(): string {
 export function linkDias(): number {
   const n = Number(process.env.EXPEDIENTES_LINK_DIAS);
   return Number.isFinite(n) && n > 0 && n <= 60 ? Math.floor(n) : 7;
+}
+
+/**
+ * Minutos de la sesión de la página pública (el link se cambia por una sesión corta). Sin
+ * variable = 30. Rango 5 a 120. Nunca dura más que el link.
+ */
+export function sesionPublicaMinutos(): number {
+  const raw = String(process.env.EXPEDIENTES_SESION_MINUTOS ?? '').trim();
+  const n = Number(raw);
+  if (raw === '' || !Number.isFinite(n)) return 30;
+  return Math.min(120, Math.max(5, Math.floor(n)));
+}
+
+/**
+ * Carga pública: segundos que la respuesta espera la lectura con IA. Si termina antes, el
+ * asegurado ve el resultado (validado u observado) en el momento; si no, se responde «recibido,
+ * en revisión» y la lectura sigue en segundo plano (avisa por correo como siempre). Sin variable
+ * = 20. Rango 0 a 90 (0 = nunca espera).
+ */
+export function esperaIaCargaMs(): number {
+  const raw = String(process.env.EXPEDIENTES_CARGA_ESPERA_IA_S ?? '').trim();
+  const n = Number(raw);
+  if (raw === '' || !Number.isFinite(n)) return 20_000;
+  return Math.min(90, Math.max(0, Math.floor(n))) * 1000;
 }
 
 /**
@@ -280,4 +313,36 @@ export function perdidasConfig(): PerdidasConfig {
     max: entero('EXPEDIENTES_PERDIDAS_MAX', 200, 1, 1000),
     buscador: flag('EXPEDIENTES_PERDIDAS_BUSCADOR'),
   };
+}
+
+// ─── Sesión del acceso sin código (cédula + póliza/placa) ───────────────────
+
+/** Minutos sin actividad tras los que la sesión vence (def. 10, rango 5-15). */
+export function sesionInactividadMin(): number {
+  return entero('EXPEDIENTES_SESION_INACTIVIDAD_MIN', 10, 5, 15);
+}
+
+/** Tope absoluto de la sesión, con o sin actividad (def. 30, rango 10-60). */
+export function sesionTopeMin(): number {
+  return entero('EXPEDIENTES_SESION_TOPE_MIN', 30, 10, 60);
+}
+
+/** Cargas permitidas por sesión durante su vida (def. 10, rango 3-50). */
+export function sesionMaxCargas(): number {
+  return entero('EXPEDIENTES_SESION_MAX_CARGAS', 10, 3, 50);
+}
+
+/** Tamaño máximo de un archivo subido por la página pública, en MB (def. 10, rango 1-25). */
+export function publicoMaxMb(): number {
+  return entero('EXPEDIENTES_PUBLICO_MAX_MB', 10, 1, 25);
+}
+
+/** Minutos de bloqueo (ventana de fallos) por póliza/placa (def. 15, rango 5-120). */
+export function polizaBloqueoMin(): number {
+  return entero('EXPEDIENTES_POLIZA_BLOQUEO_MIN', 15, 5, 120);
+}
+
+/** Secreto de los hash de auditoría y de las claves de límite. null = no configurado. */
+export function otpSecretConfigurado(): string | null {
+  return String(process.env.EXPEDIENTES_OTP_SECRET ?? '').trim() || null;
 }
