@@ -13,6 +13,7 @@ import {
   redactFlowData,
 } from '../../utils/flow-session-key';
 import logger from '../../utils/logger';
+import { firmarArchivos } from '../../utils/files-firmados';
 import {
   appendExelixiFlowToUrl,
   appendProductToUrl,
@@ -313,7 +314,7 @@ function resolveFlowMetadata(data: Record<string, unknown>): unknown {
 type FlowDocSlot = {
   status?: string;
   progress?: number;
-  file?: { url?: string };
+  file?: { url?: string; viewUrl?: string | null };
   ocr?: unknown;
 };
 
@@ -900,10 +901,33 @@ export async function startCheckoutLink(
   };
 }
 
+/**
+ * Retomar sesión: añade file.viewUrl (firmada, TTL corto) a cada documento sin tocar file.url
+ * (ruta canónica). Copia la respuesta; la sesión guardada no cambia. Sin respuesta del OCR, queda null.
+ */
+async function conViewUrl(
+  data: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  const docs = data?.documents;
+  if (!docs || typeof docs !== 'object') return data;
+  const entries = Object.entries(docs as Record<string, FlowDocSlot>);
+  const firmas = await firmarArchivos(entries.map(([, d]) => d?.file?.url));
+  const documents: Record<string, FlowDocSlot> = {};
+  for (const [k, d] of entries) {
+    const url = d?.file?.url;
+    documents[k] =
+      d && typeof url === 'string'
+        ? { ...d, file: { ...d.file, viewUrl: firmas.get(url) ?? null } }
+        : d;
+  }
+  return { ...data, documents };
+}
+
 export async function getSession(sid: string, conTokens = false) {
   const s = await loadSession(sid);
   if (!s) return null;
-  return formatSessionResponse(s, conTokens);
+  const resp = formatSessionResponse(s, conTokens);
+  return { ...resp, data: await conViewUrl(resp.data) };
 }
 
 /** Datos y cadena de módulos de la sesión original (mesa técnica: cobro RCV / patrimoniales). */
