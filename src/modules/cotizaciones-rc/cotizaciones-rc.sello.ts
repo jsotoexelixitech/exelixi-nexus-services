@@ -3,7 +3,14 @@
  * se estampa en cada página el número de póliza y el asegurado, y el archivo se renombra con ellos.
  * Funciones puras (sin I/O): el correo de la póliza las usa y, si el estampado falla, manda el PDF original.
  */
-import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
+import {
+  PDFDict,
+  PDFDocument,
+  PDFHexString,
+  PDFName,
+  StandardFonts,
+  rgb,
+} from 'pdf-lib';
 
 /** Quita acentos y caracteres raros; espacios → _; largo máximo `max`. */
 export function sanearParteNombre(
@@ -54,15 +61,163 @@ export function textoSello(cnpolizas: string[], asegurado: string): string {
 }
 
 /**
+ * Campos del «Anexo de Emisión» que el cotizador deja en blanco cuando todavía no hay póliza (pago en línea): número
+ * de póliza, vigencia desde / hasta y fecha. El cotizador guarda sus posiciones en el diccionario Info del PDF
+ * (clave ExelixiCamposAnexo, JSON); `cramo` dice de qué póliza es cada campo (RCP 27 + RCE 37 van en el mismo PDF).
+ */
+export const CAMPOS_ANEXO_CLAVE = 'ExelixiCamposAnexo';
+
+export interface CampoAnexo {
+  campo: 'poliza' | 'desde' | 'hasta' | 'fecha';
+  cramo: number;
+  pag: number;
+  x: number;
+  y: number;
+  size: number;
+  ancho: number;
+  negrita?: boolean;
+}
+
+/** Póliza emitida que llena los campos del anexo. */
+export interface PolizaAnexo {
+  cramo?: number;
+  cnpoliza: string;
+  /** ISO de la emisión: la vigencia sale de ahí (igual que nest-api). */
+  emitidaEn?: string;
+}
+
+const MESES = [
+  'enero',
+  'febrero',
+  'marzo',
+  'abril',
+  'mayo',
+  'junio',
+  'julio',
+  'agosto',
+  'septiembre',
+  'octubre',
+  'noviembre',
+  'diciembre',
+];
+const dos = (n: number) => String(n).padStart(2, '0');
+
+/**
+ * Vigencia como la arma nest-api al emitir (riesgos-generales): desde = fecha UTC de la emisión, hasta = un año
+ * después. `fecha` es la del «Caracas, …» del anexo.
+ */
+export function vigenciaDeEmision(emitidaEn: Date): {
+  desde: string;
+  hasta: string;
+  fecha: string;
+} {
+  const y = emitidaEn.getUTCFullYear();
+  const m = emitidaEn.getUTCMonth();
+  const d = emitidaEn.getUTCDate();
+  return {
+    desde: `${dos(d)}/${dos(m + 1)}/${y}`,
+    hasta: `${dos(d)}/${dos(m + 1)}/${y + 1}`,
+    fecha: `${d} de ${MESES[m]} de ${y}.`,
+  };
+}
+
+const infoDict = (doc: PDFDocument): PDFDict | undefined => {
+  const ref = doc.context.trailerInfo.Info;
+  return ref ? doc.context.lookupMaybe(ref, PDFDict) : undefined;
+};
+
+/** Campos pendientes del anexo guardados en el PDF ([] si no trae o ya se llenaron). */
+export function camposAnexo(doc: PDFDocument): CampoAnexo[] {
+  const v = infoDict(doc)?.get(PDFName.of(CAMPOS_ANEXO_CLAVE));
+  if (!(v instanceof PDFHexString)) return [];
+  try {
+    const j = JSON.parse(v.decodeText()) as { campos?: unknown };
+    if (!Array.isArray(j.campos)) return [];
+    return (j.campos as CampoAnexo[]).filter(
+      (c) =>
+        ['poliza', 'desde', 'hasta', 'fecha'].includes(c?.campo) &&
+        [c.cramo, c.pag, c.x, c.y, c.size, c.ancho].every((n) =>
+          Number.isFinite(n),
+        ),
+    );
+  } catch {
+    return [];
+  }
+}
+
+const latin1 = (t: string) => t.replace(/[^ -~¡-ÿ]/gu, '?');
+
+/**
+ * Escribe número de póliza, vigencia y fecha en los campos del anexo. Cada campo va con la póliza de su ramo (o la
+ * única, si es una sola sin ramo: cotizaciones anteriores). Los que no tienen póliza quedan pendientes en la marca; sin pendientes, la marca se borra.
+ * Devuelve cuántos campos llenó.
+ */
+async function llenarCamposAnexo(
+  doc: PDFDocument,
+  polizas: PolizaAnexo[],
+): Promise<number> {
+  const campos = camposAnexo(doc);
+  if (!campos.length) return 0;
+  const paginas = doc.getPages();
+  const regular = await doc.embedFont(StandardFonts.Helvetica);
+  const negrita = await doc.embedFont(StandardFonts.HelveticaBold);
+  const pendientes: CampoAnexo[] = [];
+  let llenos = 0;
+  for (const c of campos) {
+    const p =
+      polizas.find((q) => q.cramo === c.cramo) ??
+      (polizas.length === 1 && polizas[0].cramo == null
+        ? polizas[0]
+        : undefined);
+    const pagina = paginas[c.pag];
+    if (!p?.cnpoliza || !pagina) {
+      pendientes.push(c);
+      continue;
+    }
+    const f = p.emitidaEn ? new Date(p.emitidaEn) : new Date();
+    const vig = vigenciaDeEmision(Number.isNaN(f.getTime()) ? new Date() : f);
+    const valor = latin1(
+      c.campo === 'poliza' ? String(p.cnpoliza).trim() : vig[c.campo],
+    );
+    const font = c.negrita ? negrita : regular;
+    let size = c.size;
+    const tope = c.ancho + 40;
+    const ancho = font.widthOfTextAtSize(valor, size);
+    if (ancho > tope) size = Math.max(6, (size * tope) / ancho);
+    pagina.drawText(valor, {
+      x: c.x,
+      y: c.y,
+      size,
+      font,
+      color: rgb(0.118, 0.161, 0.231),
+    });
+    llenos += 1;
+  }
+  const info = infoDict(doc);
+  if (info) {
+    if (pendientes.length)
+      info.set(
+        PDFName.of(CAMPOS_ANEXO_CLAVE),
+        PDFHexString.fromText(JSON.stringify({ v: 1, campos: pendientes })),
+      );
+    else info.delete(PDFName.of(CAMPOS_ANEXO_CLAVE));
+  }
+  return llenos;
+}
+
+/**
  * Estampa el sello al pie de cada página (7 pt, gris oscuro, centrado, a 14 pt del borde) y pone el título del PDF.
+ * Con `polizas`, además llena el Anexo de Emisión (número de póliza y vigencia) si el PDF lo trae en blanco.
  * Devuelve el PDF nuevo con las mismas páginas.
  */
 export async function estamparSelloPoliza(
   pdf: Uint8Array,
   cnpolizas: string[],
   asegurado: string,
+  polizas: PolizaAnexo[] = [],
 ): Promise<Uint8Array> {
   const doc = await PDFDocument.load(pdf, { ignoreEncryption: true });
+  await llenarCamposAnexo(doc, polizas);
   const fuente = await doc.embedFont(StandardFonts.Helvetica);
   const sello = textoSello(cnpolizas, asegurado);
   for (const pagina of doc.getPages()) {
