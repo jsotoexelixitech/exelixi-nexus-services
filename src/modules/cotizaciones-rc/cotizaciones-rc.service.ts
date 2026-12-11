@@ -868,14 +868,20 @@ export async function enviarCorreoPoliza(codigo: string): Promise<void> {
         `[cotizaciones-rc] ${codigo}: no se leyeron los anexos: ${e instanceof Error ? e.message : String(e)}`,
       );
     }
-    // El condicionado es genérico: se identifica con la(s) póliza(s) y el asegurado (nombre de archivo y cada página).
+    // El condicionado es genérico: se identifica con la(s) póliza(s) y el asegurado (nombre de archivo y cada página);
+    // el Anexo de Emisión que armó el cotizador recibe aquí el número de póliza y la vigencia de cada una.
     // Si el estampado falla, sale el PDF original con el nombre nuevo: el correo no se rompe.
     if (anexos) {
       const numerosPol = polizas.map((p) => p.cnpoliza);
       const nombreNuevo = nombreAnexosPoliza(numerosPol, fila.tomadorNombre);
       try {
         const pdfSellado = Buffer.from(
-          await estamparSelloPoliza(anexos.pdf, numerosPol, fila.tomadorNombre),
+          await estamparSelloPoliza(
+            anexos.pdf,
+            numerosPol,
+            fila.tomadorNombre,
+            polizas,
+          ),
         );
         anexos = { nombre: nombreNuevo, pdf: pdfSellado };
       } catch (e) {
