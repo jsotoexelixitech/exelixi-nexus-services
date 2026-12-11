@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { PDFDocument } from 'pdf-lib';
+import { PDFDocument, PDFHexString, PDFName } from 'pdf-lib';
 import {
+  CAMPOS_ANEXO_CLAVE,
+  camposAnexo,
   estamparSelloPoliza,
+  vigenciaDeEmision,
   nombreAnexosPoliza,
   sanearParteNombre,
   textoSello,
@@ -51,5 +54,67 @@ describe('sello de anexos de póliza', () => {
     await expect(
       estamparSelloPoliza(new Uint8Array([1, 2, 3]), ['1'], 'X'),
     ).rejects.toThrow();
+  });
+
+  describe('Anexo de Emisión (campos que deja el cotizador)', () => {
+    /** PDF como lo arma el cotizador: dos anexos (RCP 27 y RCE 37) con póliza, desde, hasta y fecha en blanco. */
+    const conCampos = async () => {
+      const d = await PDFDocument.create();
+      d.addPage([612, 792]);
+      d.addPage([612, 792]);
+      d.setKeywords(['anexo-emision']);
+      const campos = [27, 37].flatMap((cramo, pag) =>
+        (['poliza', 'desde', 'hasta', 'fecha'] as const).map((campo, k) => ({
+          campo,
+          cramo,
+          pag,
+          x: 150,
+          y: 600 - k * 40,
+          size: 9.5,
+          ancho: 60,
+          negrita: campo !== 'fecha',
+        })),
+      );
+      const info = d.context.lookup(d.context.trailerInfo.Info);
+      (info as unknown as { set: (k: PDFName, v: PDFHexString) => void }).set(
+        PDFName.of(CAMPOS_ANEXO_CLAVE),
+        PDFHexString.fromText(JSON.stringify({ v: 1, campos })),
+      );
+      return d.save();
+    };
+
+    it('vigencia igual a nest-api: fecha UTC y un año después', () => {
+      expect(vigenciaDeEmision(new Date('2026-12-11T15:00:00Z'))).toEqual({
+        desde: '11/12/2026',
+        hasta: '11/12/2027',
+        fecha: '11 de diciembre de 2026.',
+      });
+    });
+
+    it('llena cada póliza por ramo y borra la marca', async () => {
+      const origen = await conCampos();
+      expect(camposAnexo(await PDFDocument.load(origen))).toHaveLength(8);
+      const sal = await estamparSelloPoliza(origen, ['P-1', 'E-1'], 'Ana', [
+        { cramo: 37, cnpoliza: 'E-1', emitidaEn: '2026-12-11T14:00:00Z' },
+        { cramo: 27, cnpoliza: 'P-1', emitidaEn: '2026-12-11T14:00:00Z' },
+      ]);
+      const r = await PDFDocument.load(sal);
+      expect(camposAnexo(r)).toEqual([]);
+      expect(r.getPageCount()).toBe(2);
+    });
+
+    it('sin la póliza de un ramo, sus campos quedan pendientes', async () => {
+      const sal = await estamparSelloPoliza(await conCampos(), ['P-1'], 'Ana', [
+        { cramo: 27, cnpoliza: 'P-1' },
+      ]);
+      const pendientes = camposAnexo(await PDFDocument.load(sal));
+      expect(pendientes).toHaveLength(4);
+      expect(pendientes.every((c) => c.cramo === 37)).toBe(true);
+    });
+
+    it('sin pólizas (llamada anterior) no toca la marca', async () => {
+      const sal = await estamparSelloPoliza(await conCampos(), ['1'], 'X');
+      expect(camposAnexo(await PDFDocument.load(sal))).toHaveLength(8);
+    });
   });
 });
