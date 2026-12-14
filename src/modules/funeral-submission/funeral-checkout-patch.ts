@@ -33,16 +33,18 @@ const BF_MAX_LEN = 120;
  */
 export function sanitizeBeneficiarioFinal(
   raw: unknown,
-): Record<string, string> | undefined {
+): Record<string, string | boolean> | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const src = raw as Record<string, unknown>;
-  const out: Record<string, string> = {};
+  const out: Record<string, string | boolean> = {};
   for (const k of BF_KEYS) {
     const v = src[k];
     if (typeof v !== 'string' && typeof v !== 'number') continue;
     const s = String(v).trim();
     if (s && s.length <= BF_MAX_LEN) out[k] = s;
   }
+  // reemplazar: el J ya tenía BF y el usuario indicó que cambió; nest-api lo necesita al emitir.
+  if (src.reemplazar === true && Object.keys(out).length) out.reemplazar = true;
   return Object.keys(out).length ? out : undefined;
 }
 

@@ -142,6 +142,21 @@ describe('beneficiario_final en el patch de cobro', () => {
     expect(out.rif).toBe('12345678');
   });
 
+  it('conserva reemplazar:true y lo omite si no es true', () => {
+    const si = buildFuneralCheckoutPatch(
+      { ...base, beneficiario_final: { ...bf, reemplazar: true } },
+      { submissionId: 's5', cplan: '7' },
+    );
+    expect((si.beneficiario_final as Record<string, unknown>).reemplazar).toBe(true);
+    for (const r of [false, 'true', 1, undefined]) {
+      const no = buildFuneralCheckoutPatch(
+        { ...base, beneficiario_final: { ...bf, reemplazar: r } },
+        { submissionId: 's6', cplan: '7' },
+      );
+      expect('reemplazar' in (no.beneficiario_final as object)).toBe(false);
+    }
+  });
+
   it('un BF no objeto o vacío no se guarda', () => {
     for (const raw of ['x', [bf], {}, { hack: 1 }]) {
       const patch = buildFuneralCheckoutPatch(
