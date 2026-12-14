@@ -25,6 +25,10 @@ const BF_KEYS = [
   'estado_civil',
 ] as const;
 const BF_MAX_LEN = 120;
+/** Niveles máximos de la cadena J→J→V (nivel 1 = BF del tomador). */
+const BF_MAX_NIVELES = 3;
+
+type BfSaneado = { [k: string]: string | boolean | BfSaneado };
 
 /**
  * Sanea el beneficiario final del snapshot: solo claves conocidas, valores string/número cortos.
@@ -33,10 +37,11 @@ const BF_MAX_LEN = 120;
  */
 export function sanitizeBeneficiarioFinal(
   raw: unknown,
-): Record<string, string | boolean> | undefined {
+  nivel = 1,
+): BfSaneado | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const src = raw as Record<string, unknown>;
-  const out: Record<string, string | boolean> = {};
+  const out: BfSaneado = {};
   for (const k of BF_KEYS) {
     const v = src[k];
     if (typeof v !== 'string' && typeof v !== 'number') continue;
@@ -44,7 +49,13 @@ export function sanitizeBeneficiarioFinal(
     if (s && s.length <= BF_MAX_LEN) out[k] = s;
   }
   // reemplazar: el J ya tenía BF y el usuario indicó que cambió; nest-api lo necesita al emitir.
-  if (src.reemplazar === true && Object.keys(out).length) out.reemplazar = true;
+  // Solo en el nivel 1; los eslabones anidados nunca llevan reemplazar.
+  if (nivel === 1 && src.reemplazar === true && Object.keys(out).length) out.reemplazar = true;
+  // Cadena J→J→V: beneficiario_final anidado (hasta BF_MAX_NIVELES niveles).
+  if (Object.keys(out).length && nivel < BF_MAX_NIVELES) {
+    const anidado = sanitizeBeneficiarioFinal(src.beneficiario_final, nivel + 1);
+    if (anidado) out.beneficiario_final = anidado;
+  }
   return Object.keys(out).length ? out : undefined;
 }
 
