@@ -107,6 +107,27 @@ describe('beneficiario_final en el patch de cobro', () => {
     }
   });
 
+  it('conserva la cadena J→J→V anidada, reemplazar solo en nivel 1 y tope de 3 niveles', () => {
+    const cadena = {
+      tipo_cedula: 'J', rif: '500100200', nombre: 'HOLDING, C.A.', reemplazar: true,
+      beneficiario_final: {
+        tipo_cedula: 'J', rif: '500100300', nombre: 'FILIAL, C.A.', reemplazar: true, hack: 'x',
+        beneficiario_final: { ...bf, beneficiario_final: { tipo_cedula: 'V', rif: '9', nombre: 'cuarto' } },
+      },
+    };
+    const patch = buildFuneralCheckoutPatch(
+      { ...base, beneficiario_final: cadena },
+      { submissionId: 's7', cplan: '7' },
+    );
+    expect(patch.beneficiario_final).toEqual({
+      tipo_cedula: 'J', rif: '500100200', nombre: 'HOLDING, C.A.', reemplazar: true,
+      beneficiario_final: {
+        tipo_cedula: 'J', rif: '500100300', nombre: 'FILIAL, C.A.',
+        beneficiario_final: bf,
+      },
+    });
+  });
+
   it('un BF no objeto o vacío no se guarda', () => {
     for (const raw of ['x', [bf], {}, { hack: 1 }]) {
       const patch = buildFuneralCheckoutPatch(
