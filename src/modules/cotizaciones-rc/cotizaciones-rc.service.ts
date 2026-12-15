@@ -67,6 +67,7 @@ import {
   type Opcion,
   type PagoConfirmado,
   type PolizaCotizacion,
+  nombreAseguradoDe,
 } from './cotizaciones-rc.domain';
 
 type Obj = Record<string, unknown>;
@@ -632,13 +633,15 @@ export async function enviarCorreoPoliza(codigo: string): Promise<void> {
     // Si el estampado falla, sale el PDF original con el nombre nuevo: el correo no se rompe.
     if (anexos) {
       const numerosPol = polizas.map((p) => p.cnpoliza);
-      const nombreNuevo = nombreAnexosPoliza(numerosPol, fila.tomadorNombre);
+      // Con asegurado distinto del tomador (iTop R-101155) el condicionado lleva el asegurado; el correo va al tomador.
+      const asegurado = nombreAseguradoDe(fila.datos, fila.tomadorNombre);
+      const nombreNuevo = nombreAnexosPoliza(numerosPol, asegurado);
       try {
         const pdfSellado = Buffer.from(
           await estamparSelloPoliza(
             anexos.pdf,
             numerosPol,
-            fila.tomadorNombre,
+            asegurado,
             polizas,
           ),
         );
