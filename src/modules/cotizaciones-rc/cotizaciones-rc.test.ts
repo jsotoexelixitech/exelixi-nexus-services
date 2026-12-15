@@ -71,6 +71,7 @@ import {
   pagoDeNotificacion,
   sha256,
   validarCotizacionNueva,
+  nombreAseguradoDe,
   type FilaCotizacion,
 } from './cotizaciones-rc.domain';
 
@@ -1982,5 +1983,14 @@ describe('rutas del canal: exigen firma del cotizador (x-cotizador-ts + x-cotiza
       .get('/api/cotizaciones-rc?vigencia=todas')
       .set(canal('GET', '/api/cotizaciones-rc?vigencia=todas'));
     expect(lista.status).toBe(200);
+  });
+});
+
+describe('cotizaciones-rc · asegurado distinto del tomador (iTop R-101155)', () => {
+  it('el condicionado lleva el asegurado de datos.asegurado; sin él, el tomador', () => {
+    expect(nombreAseguradoDe({ asegurado: { nombre: ' Jorge Luis Mariña González ', rif: 'V-12345678' } }, 'ACME C.A.')).toBe('Jorge Luis Mariña González');
+    expect(nombreAseguradoDe({ tomador: { nombre: 'ACME C.A.' } }, 'ACME C.A.')).toBe('ACME C.A.');
+    expect(nombreAseguradoDe({ asegurado: { nombre: '   ' } }, 'ACME C.A.')).toBe('ACME C.A.');
+    expect(nombreAseguradoDe(null, 'ACME C.A.')).toBe('ACME C.A.');
   });
 });

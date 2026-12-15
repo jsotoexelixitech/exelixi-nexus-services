@@ -212,6 +212,15 @@ export function validarCotizacionNueva(body: unknown): CotizacionNueva {
   };
 }
 
+/**
+ * Nombre del asegurado de la póliza para el condicionado (sello y nombre del archivo): el asegurado distinto del
+ * tomador que manda el cotizador en `datos.asegurado` (iTop R-101155) o, si no viene, el tomador.
+ */
+export function nombreAseguradoDe(datos: unknown, tomadorNombre: string): string {
+  const a = esObj(datos) && esObj(datos.asegurado) ? datos.asegurado : null;
+  return (a && texto(a.nombre, 200)) || tomadorNombre;
+}
+
 export interface Alternativa {
   opcion: Opcion;
   limite: number;
