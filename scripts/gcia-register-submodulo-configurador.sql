@@ -1,4 +1,4 @@
--- Srv-Gcia-proyect (GCIA, PRODUCCIÓN) — Submódulo «Configurador de productos» para el SSO de Sys2000 (target `configurador`).
+-- Srv-Gcia-proyect (GCIA, PRODUCCIÓN) — Submódulo «Configurador de productos» para el SSO de Sys2000 (target `producto-builder`).
 -- Idempotente. La empresa La Mundial se busca por nombre (no hay id confirmado en scripts): aborta si hay 0 o más de 1.
 --
 --   cd ~/exelixi/nexus-api && source .env && unset PORT
@@ -22,16 +22,16 @@ BEGIN
   END IF;
   RAISE NOTICE 'Empresa La Mundial: id=%', v_empresa_id;
   -- Guarda: findSubmoduloPorNombreDeTarget toma el PRIMER submódulo activo (menor id) cuyo nombre o URL contenga
-  -- «configurador»; si ya hay otro distinto del nuestro, abriría el equivocado. En ese caso se aborta sin tocar nada.
+  -- «producto-builder» (o «producto builder»); si ya hay otro distinto del nuestro, abriría el equivocado. En ese caso se aborta sin tocar nada.
   SELECT string_agg('id=' || s.submodulo_id || ' «' || s.submodulo_nombre || '» ' || COALESCE(s.submodulo_url, '-'), '; ')
     INTO v_otros
   FROM submodulo s
   WHERE s.submodulo_estatus = true
-    AND (s.submodulo_nombre ILIKE '%configurador%' OR s.submodulo_url ILIKE '%configurador%')
+    AND (s.submodulo_nombre ILIKE '%producto-builder%' OR s.submodulo_nombre ILIKE '%producto builder%' OR s.submodulo_url ILIKE '%producto-builder%')
     AND NOT (s.submodulo_nombre = v_submodulo_nombre
              AND s.submodulo_modulo_id IN (SELECT modulo_id FROM modulo WHERE modulo_nombre = v_modulo_nombre));
   IF v_otros IS NOT NULL THEN
-    RAISE NOTICE 'Ya existe otro submódulo activo con «configurador» en nombre o URL: %', v_otros;
+    RAISE NOTICE 'Ya existe otro submódulo activo con «producto-builder» en nombre o URL: %', v_otros;
     RAISE EXCEPTION 'Abortado sin cambios: desactiva o renombra ese submódulo (el sso-delegate abriría el equivocado).';
   END IF;
 
@@ -96,8 +96,8 @@ LEFT JOIN empresa_modulo em ON em.emmo_modulo_id = m.modulo_id
 LEFT JOIN empresa_submodulo es ON es.emsm_submodulo_id = s.submodulo_id AND es.emsm_empresa_id = em.emmo_empresa_id
 WHERE m.modulo_nombre = 'Configurador de productos';
 
--- Todo submódulo que contenga «configurador» (debe verse solo el nuestro como activo).
+-- Todo submódulo que contenga «producto-builder» (debe verse solo el nuestro como activo).
 SELECT submodulo_id, submodulo_nombre, submodulo_url, submodulo_estatus
 FROM submodulo
-WHERE submodulo_nombre ILIKE '%configurador%' OR submodulo_url ILIKE '%configurador%'
+WHERE submodulo_nombre ILIKE '%producto-builder%' OR submodulo_nombre ILIKE '%producto builder%' OR submodulo_url ILIKE '%producto-builder%'
 ORDER BY submodulo_id;
