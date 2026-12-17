@@ -126,6 +126,32 @@ router.get('/demo', ssoSessionLimiter, controller.demo);
 
 /**
  * @openapi
+ * /api/portal/invitado:
+ *   post:
+ *     tags:
+ *       - Portal
+ *     summary: Sesión invitada de la marca neutra (sin login)
+ *     description: |
+ *       Devuelve `{ nexus_token }`: el mismo pase demo de un solo uso de `/demo`, que el portal
+ *       canjea en `/sso-session`. La identidad sale de las variables `PORTAL_DEMO_*` (siempre un
+ *       productor; sin monitor de expedientes y con el actor fijo en sso-delegate).
+ *       Apagado por defecto: sin `PORTAL_INVITADO_ENABLED=true` responde 404. Nunca funciona con
+ *       `EXPEDIENTES_ENTORNO=produccion` ni con el portal de producción. Comparte el límite de
+ *       `/sso-session` (30 por minuto por IP).
+ *     responses:
+ *       200:
+ *         description: Pase en `data.nexus_token`
+ *       404:
+ *         description: Invitado apagado
+ *       429:
+ *         description: Demasiados intentos
+ *       503:
+ *         description: Encendido pero mal configurado (detalle en el log)
+ */
+router.post('/invitado', ssoSessionLimiter, controller.invitado);
+
+/**
+ * @openapi
  * /api/portal/demo/colectivo:
  *   get:
  *     tags:

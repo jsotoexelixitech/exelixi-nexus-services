@@ -8,7 +8,7 @@ import { AppError } from '../../utils/app-error';
 import { getErrorMessage } from '../../utils/error-handler';
 import { loginPortalSis2000 } from './portal-sis2000-login.service';
 import { startPortalSsoSession } from './portal-sso-session.service';
-import { crearPaseDemo } from './portal-demo.service';
+import { crearPaseDemo, crearPaseInvitado } from './portal-demo.service';
 import {
   COOKIE_VISITANTE_COLECTIVO,
   COOKIE_VISITANTE_MAX_AGE_MS,
@@ -93,6 +93,32 @@ export class PortalController {
       res
         .status(503)
         .json({ success: false, message: 'El demo no está disponible.' });
+    }
+  };
+
+  /**
+   * POST /api/portal/invitado
+   * Sesión invitada de la marca neutra: entrega un pase demo de un solo uso que el portal
+   * canjea en /sso-session sin login. Apagado (PORTAL_INVITADO_ENABLED distinto de true): 404.
+   */
+  invitado = (req: Request, res: Response): void => {
+    res.set('Cache-Control', 'no-store');
+    try {
+      const pase = crearPaseInvitado();
+      logger.info(
+        `[portal-invitado] pase entregado empresa=${pase.empresaId} productor=${pase.cproductor} jti=${pase.jti} ip=${req.ip ?? ''}`,
+      );
+      res.json({ success: true, data: { nexus_token: pase.nexusToken } });
+    } catch (error: unknown) {
+      const status = error instanceof AppError ? error.statusCode : 500;
+      if (status === 404) {
+        res.status(404).json({ success: false, message: 'Ruta no encontrada' });
+        return;
+      }
+      logger.error(`[portal-invitado] ${getErrorMessage(error)}`);
+      res
+        .status(503)
+        .json({ success: false, message: 'El acceso invitado no está disponible.' });
     }
   };
 

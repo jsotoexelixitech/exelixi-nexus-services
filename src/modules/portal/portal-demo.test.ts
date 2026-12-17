@@ -51,6 +51,7 @@ app.use(express.json());
 app.use('/api/portal', router);
 
 const VARS = [
+  'PORTAL_INVITADO_ENABLED',
   'PORTAL_DEMO_ENABLED',
   'PORTAL_DEMO_URL',
   'PORTAL_DEMO_MARCA',
@@ -360,5 +361,95 @@ describe('la sesión demo no ve el monitor ni cambia de actor', () => {
     ['Demo productores', false],
   ])('rolNoPermitidoDemo(%s) = %s', (nombre, esperado) => {
     expect(rolNoPermitidoDemo(nombre)).toBe(esperado);
+  });
+});
+
+describe('POST /api/portal/invitado (marca neutra sin login)', () => {
+  /** Invitado en el 120: sin PORTAL_DEMO_ENABLED ni URL de demo; portal en cierrelmds. */
+  function encenderInvitado() {
+    process.env.PORTAL_INVITADO_ENABLED = 'true';
+    process.env.PORTAL_PUBLIC_URL = 'https://cierrelmds.exelixitech.com/portal-lm';
+    process.env.PORTAL_DEMO_EMPRESA_ID = '14';
+    process.env.PORTAL_DEMO_ROLE_ID = '9';
+    process.env.PORTAL_DEMO_CPRODUCTOR = '348';
+    process.env.PORTAL_DEMO_CGESTOR = '348-342';
+  }
+
+  function invitado(body: Record<string, unknown> = {}) {
+    ip += 1;
+    return request(app)
+      .post('/api/portal/invitado')
+      .set('X-Forwarded-For', `10.1.0.${ip}`)
+      .send(body);
+  }
+
+  it('apagado por defecto: 404 y no acuña pase', async () => {
+    const r = await invitado();
+    expect(r.status).toBe(404);
+    expect(r.body.data).toBeUndefined();
+    expect(log.info).not.toHaveBeenCalled();
+  });
+
+  it('el demo encendido no enciende el invitado', async () => {
+    encenderDemo();
+    expect((await invitado()).status).toBe(404);
+  });
+
+  it('encendido: 200 con un pase demo de productor, aun con el portal en cierrelmds', async () => {
+    encenderInvitado();
+    const r = await invitado({ cproductor: '999', crol: '1', empresaId: 7 });
+    expect(r.status).toBe(200);
+    expect(r.headers['cache-control']).toBe('no-store');
+    const pase = verifyPortalSsoToken(r.body.data.nexus_token);
+    expect(pase.destino).toBe('demo');
+    expect(pase.empresaId).toBe(14);
+    expect(pase.metadata).toMatchObject({ cproductor: '348', crol: '5', centidad: 'P' });
+    expect(log.info.mock.calls[0][0]).toMatch(/^\[portal-invitado\] pase entregado empresa=14 productor=348 /);
+    expect(log.info.mock.calls[0][0]).not.toContain(r.body.data.nexus_token);
+  });
+
+  it('el pase se canjea una sola vez con el rol del demo', async () => {
+    encenderInvitado();
+    const pase = (await invitado()).body.data.nexus_token;
+    const s = await startPortalSsoSession(pase);
+    expect(db.usuario.create.mock.calls[0][0].data.roleId).toBe(9);
+    expect(s.user).toMatchObject({ demo: true });
+    await expect(startPortalSsoSession(pase)).rejects.toMatchObject({ statusCode: 401 });
+  });
+
+  it('invitado apagado tras acuñar el pase: no abre sesión', async () => {
+    encenderInvitado();
+    const pase = (await invitado()).body.data.nexus_token;
+    delete process.env.PORTAL_INVITADO_ENABLED;
+    await expect(startPortalSsoSession(pase)).rejects.toMatchObject({ statusCode: 404 });
+  });
+
+  it('aplicarIdentidadDemo fija el actor con el invitado encendido', () => {
+    encenderInvitado();
+    expect(aplicarIdentidadDemo({ cproductor: '999', crol: '1' })).toMatchObject({
+      cproductor: '348',
+      crol: '5',
+    });
+  });
+
+  it.each([
+    ['producción declarada', { EXPEDIENTES_ENTORNO: 'produccion' }],
+    ['portal de producción', { PORTAL_PUBLIC_URL: 'https://marketplace.exelixitech.com/' }],
+    ['Nexus de producción', { PORTAL_PUBLIC_URL: 'https://nexus-api.exelixitech.com/portal' }],
+    ['producción con punto final', { PORTAL_PUBLIC_URL: 'https://marketplace.exelixitech.com./' }],
+    ['sin PORTAL_PUBLIC_URL', { PORTAL_PUBLIC_URL: '' }],
+    ['PORTAL_PUBLIC_URL sin esquema', { PORTAL_PUBLIC_URL: 'marketplace.exelixitech.com' }],
+    ['sin empresa', { PORTAL_DEMO_EMPRESA_ID: '' }],
+    ['rol 1', { PORTAL_DEMO_ROLE_ID: '1' }],
+    ['productor de la casa', { PORTAL_DEMO_CPRODUCTOR: '80080' }],
+    ['crol técnico', { PORTAL_DEMO_CROL: '3' }],
+  ])('mal configurado (%s): 503 genérico, sin pase', async (_n, vars) => {
+    encenderInvitado();
+    Object.assign(process.env, vars);
+    const r = await invitado();
+    expect(r.status).toBe(503);
+    expect(r.body.message).toBe('El acceso invitado no está disponible.');
+    expect(r.body.data).toBeUndefined();
+    expect(log.error).toHaveBeenCalled();
   });
 });

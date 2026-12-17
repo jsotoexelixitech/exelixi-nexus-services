@@ -6,7 +6,7 @@ import { AppError } from '../../utils/app-error';
 import logger from '../../utils/logger';
 import { encrypt } from '../../utils/crypto';
 import { verifyPortalSsoToken } from '../../utils/tenant-token';
-import { leerConfigDemo, rolNoPermitidoDemo } from './portal-demo.service';
+import { leerConfigSesionDemo, rolNoPermitidoDemo } from './portal-demo.service';
 import { SIS2000_PORTAL_EMAIL_DOMAIN } from './portal-sis2000-login.service';
 import {
   identidadPermitida,
@@ -68,7 +68,7 @@ export async function startPortalSsoSession(nexusToken: string) {
   const demo = pass.destino === 'demo';
   let roleId: number | null;
   if (demo) {
-    const cfg = leerConfigDemo(); // 404 si se apagó el demo después de acuñar el pase
+    const cfg = leerConfigSesionDemo(); // 404 si se apagaron demo e invitado tras acuñar el pase
     if (pass.empresaId !== cfg.empresaId) {
       throw new AppError('El acceso demo no es válido.', 401);
     }

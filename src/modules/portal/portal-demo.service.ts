@@ -8,6 +8,10 @@
  * Apagado por defecto (PORTAL_DEMO_ENABLED=true para encenderlo). Solo para QA: se niega
  * a funcionar con EXPEDIENTES_ENTORNO=produccion o si la URL apunta a cierrelmds.
  *
+ * POST /api/portal/invitado (PORTAL_INVITADO_ENABLED=true, apagado por defecto) acuña el
+ * mismo pase para la marca neutra sin login: el portal lo pide y lo canjea solo. Se niega con
+ * EXPEDIENTES_ENTORNO=produccion o si PORTAL_PUBLIC_URL es el portal de producción.
+ *
  * La identidad del pase sale SOLO de variables de entorno, nunca de la petición, y siempre
  * es un productor (centidad P, crol 5 u 8): nunca técnico, administrador ni monitor.
  */
@@ -22,6 +26,11 @@ const CROL_PRODUCTOR = ['5', '8'];
 const CPRODUCTOR_CASA = '80080';
 /** Hosts de producción: el demo nunca redirige ahí. */
 const HOSTS_PRODUCCION = ['cierrelmds.exelixitech.com'];
+/** Portal y Nexus de producción (GCIA): la sesión invitada nunca se abre ahí. */
+const HOSTS_PRODUCCION_GCIA = [
+  'marketplace.exelixitech.com',
+  'nexus-api.exelixitech.com',
+];
 
 /** Campos de actor Sis2000 que el pase demo fija y que ninguna petición puede cambiar. */
 export const CAMPOS_ACTOR_DEMO = [
@@ -46,12 +55,15 @@ export const CAMPOS_ACTOR_DEMO = [
   'cdepartamento',
 ] as const;
 
-export interface PortalDemoConfig {
+export interface PortalDemoIdentidad {
   empresaId: number;
   roleId: number;
+  metadata: Record<string, string>;
+}
+
+export interface PortalDemoConfig extends PortalDemoIdentidad {
   url: string;
   marca: string;
-  metadata: Record<string, string>;
 }
 
 function env(name: string): string {
@@ -88,23 +100,12 @@ function urlEntrada(): string {
 }
 
 /**
- * Lee y valida la configuración del demo. Lanza 404 si está apagado y 503 si está
- * encendido pero incompleto o con una identidad que no es de productor.
+ * Identidad del demo / invitado (variables PORTAL_DEMO_*). Lanza 503 en producción o si
+ * está incompleta o no es de productor. No mira si el demo o el invitado están encendidos.
  */
-export function leerConfigDemo(): PortalDemoConfig {
-  if (!portalDemoHabilitado()) throw new AppError('Ruta no encontrada', 404);
+function leerIdentidadDemo(): PortalDemoIdentidad {
   if (expedientesEsProduccion()) {
     throw malConfigurado('no se permite en producción.');
-  }
-
-  const url = urlEntrada();
-  const parsed = parsearUrl(url);
-  if (!parsed || !/^https?:$/.test(parsed.protocol)) {
-    throw malConfigurado('defina PORTAL_DEMO_URL (o PORTAL_PUBLIC_URL).');
-  }
-  const host = parsed.hostname.toLowerCase();
-  if (HOSTS_PRODUCCION.includes(host)) {
-    throw malConfigurado(`la URL apunta a producción (${host}).`);
   }
 
   const empresaId = envEntero('PORTAL_DEMO_EMPRESA_ID');
@@ -151,19 +152,82 @@ export function leerConfigDemo(): PortalDemoConfig {
   const xcanal = env('PORTAL_DEMO_XCANAL');
   if (xcanal) metadata.xcanal = xcanal.slice(0, 150);
 
+  return { empresaId, roleId, metadata };
+}
+
+/**
+ * Lee y valida la configuración del demo. Lanza 404 si está apagado y 503 si está
+ * encendido pero incompleto o con una identidad que no es de productor.
+ */
+export function leerConfigDemo(): PortalDemoConfig {
+  if (!portalDemoHabilitado()) throw new AppError('Ruta no encontrada', 404);
+  const identidad = leerIdentidadDemo();
+
+  const url = urlEntrada();
+  const parsed = parsearUrl(url);
+  if (!parsed || !/^https?:$/.test(parsed.protocol)) {
+    throw malConfigurado('defina PORTAL_DEMO_URL (o PORTAL_PUBLIC_URL).');
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (HOSTS_PRODUCCION.includes(host)) {
+    throw malConfigurado(`la URL apunta a producción (${host}).`);
+  }
+
   return {
-    empresaId,
-    roleId,
+    ...identidad,
     url,
     marca: env('PORTAL_DEMO_MARCA') || 'neutra',
-    metadata,
   };
+}
+
+/**
+ * Sesión invitada de la marca neutra (POST /api/portal/invitado): el portal entra sin
+ * login con la misma identidad del demo. Apagada por defecto (PORTAL_INVITADO_ENABLED=true).
+ */
+export function portalInvitadoHabilitado(): boolean {
+  return env('PORTAL_INVITADO_ENABLED').toLowerCase() === 'true';
+}
+
+/**
+ * Identidad para canjear un pase demo (sso-session) o fijar el actor (sso-delegate):
+ * vale mientras el demo o el invitado sigan encendidos. 404 si los dos están apagados.
+ */
+export function leerConfigSesionDemo(): PortalDemoIdentidad {
+  if (portalInvitadoHabilitado()) return leerConfigInvitado();
+  if (portalDemoHabilitado()) return leerConfigDemo();
+  throw new AppError('Ruta no encontrada', 404);
+}
+
+/** Configuración del invitado: identidad del demo y nunca con el portal de producción. */
+function leerConfigInvitado(): PortalDemoIdentidad {
+  if (!portalInvitadoHabilitado()) throw new AppError('Ruta no encontrada', 404);
+  const identidad = leerIdentidadDemo();
+  // Falla cerrado: sin un portal público conocido no se sabe en qué ambiente está.
+  const publica = parsearUrl(env('PORTAL_PUBLIC_URL'));
+  if (!publica || !/^https?:$/.test(publica.protocol)) {
+    throw malConfigurado('defina PORTAL_PUBLIC_URL (URL del portal de este ambiente).');
+  }
+  const host = publica.hostname.toLowerCase().replace(/\.+$/, '');
+  if (HOSTS_PRODUCCION_GCIA.includes(host)) {
+    throw malConfigurado(`el portal es el de producción (${host}).`);
+  }
+  return identidad;
 }
 
 /** Nombre de rol que el demo no acepta (administrador o técnico). */
 export function rolNoPermitidoDemo(nombre: string): boolean {
   const n = nombre.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
   return /admin|tecnic|monitor|super/.test(n);
+}
+
+function acunarPase(identidad: PortalDemoIdentidad) {
+  const pase = generatePortalSsoToken(
+    identidad.empresaId,
+    identidad.metadata,
+    'demo',
+  );
+  const jti = String((jwt.decode(pase) as { jti?: string } | null)?.jti ?? '');
+  return { pase, jti };
 }
 
 /**
@@ -177,13 +241,32 @@ export function crearPaseDemo(): {
   cproductor: string;
 } {
   const cfg = leerConfigDemo();
-  const pase = generatePortalSsoToken(cfg.empresaId, cfg.metadata, 'demo');
-  const jti = String((jwt.decode(pase) as { jti?: string } | null)?.jti ?? '');
+  const { pase, jti } = acunarPase(cfg);
   const destino = new URL(cfg.url);
   destino.searchParams.set('marca', cfg.marca);
   destino.searchParams.set('nexus_token', pase);
   return {
     redirectUrl: destino.toString(),
+    jti,
+    empresaId: cfg.empresaId,
+    cproductor: cfg.metadata.cproductor,
+  };
+}
+
+/**
+ * Acuña el pase de la sesión invitada (el mismo pase demo, de un solo uso) para que el
+ * portal lo canjee en /sso-session sin pantalla de login.
+ */
+export function crearPaseInvitado(): {
+  nexusToken: string;
+  jti: string;
+  empresaId: number;
+  cproductor: string;
+} {
+  const cfg = leerConfigInvitado();
+  const { pase, jti } = acunarPase(cfg);
+  return {
+    nexusToken: pase,
     jti,
     empresaId: cfg.empresaId,
     cproductor: cfg.metadata.cproductor,
@@ -198,7 +281,7 @@ export function crearPaseDemo(): {
 export function aplicarIdentidadDemo<T extends Record<string, unknown>>(
   metadata: T,
 ): T {
-  const cfg = leerConfigDemo();
+  const cfg = leerConfigSesionDemo();
   const out: Record<string, unknown> = { ...metadata };
   for (const campo of CAMPOS_ACTOR_DEMO) delete out[campo];
   return { ...out, ...cfg.metadata } as T;
