@@ -12,6 +12,53 @@ function round2(n: number): number {
   return Math.round(n * 100) / 100;
 }
 
+/** Claves permitidas del BF (contrato con nest-api); cualquier otra se descarta. */
+const BF_KEYS = [
+  'tipo_cedula',
+  'rif',
+  'nombre',
+  'segundo_nombre',
+  'apellido',
+  'segundo_apellido',
+  'fnac',
+  'sexo',
+  'estado_civil',
+] as const;
+const BF_MAX_LEN = 120;
+/** Niveles máximos de la cadena J→J→V (nivel 1 = BF del tomador). */
+const BF_MAX_NIVELES = 3;
+
+type BfSaneado = { [k: string]: string | boolean | BfSaneado };
+
+/**
+ * Sanea el beneficiario final del snapshot: solo claves conocidas, valores string/número cortos.
+ * Devuelve undefined si no viene o queda vacío (comportamiento idéntico al de antes).
+ * La obligatoriedad y el fondo los valida nest-api al emitir.
+ */
+export function sanitizeBeneficiarioFinal(
+  raw: unknown,
+  nivel = 1,
+): BfSaneado | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const src = raw as Record<string, unknown>;
+  const out: BfSaneado = {};
+  for (const k of BF_KEYS) {
+    const v = src[k];
+    if (typeof v !== 'string' && typeof v !== 'number') continue;
+    const s = String(v).trim();
+    if (s && s.length <= BF_MAX_LEN) out[k] = s;
+  }
+  // reemplazar: el J ya tenía BF y el usuario indicó que cambió; nest-api lo necesita al emitir.
+  // Solo en el nivel 1; los eslabones anidados nunca llevan reemplazar.
+  if (nivel === 1 && src.reemplazar === true && Object.keys(out).length) out.reemplazar = true;
+  // Cadena J→J→V: beneficiario_final anidado (hasta BF_MAX_NIVELES niveles).
+  if (Object.keys(out).length && nivel < BF_MAX_NIVELES) {
+    const anidado = sanitizeBeneficiarioFinal(src.beneficiario_final, nivel + 1);
+    if (anidado) out.beneficiario_final = anidado;
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
 export function buildFuneralCheckoutPatch(
   snapshot: Record<string, unknown>,
   opts: {
@@ -64,6 +111,8 @@ export function buildFuneralCheckoutPatch(
     );
   }
 
+  const bf = sanitizeBeneficiarioFinal(snapshot.beneficiario_final);
+
   const prevCanal =
     snapshot.metadataCanal && typeof snapshot.metadataCanal === 'object'
       ? (snapshot.metadataCanal as Record<string, unknown>)
@@ -76,6 +125,7 @@ export function buildFuneralCheckoutPatch(
     sameInsured: snapshot.sameInsured,
     hasBeneficiary: snapshot.hasBeneficiary,
     beneficiario: snapshot.beneficiario,
+    ...(bf ? { beneficiario_final: bf } : {}),
     funeral: snapshot.funeral,
     selectedPlan: snapshot.selectedPlan,
     quote: snapshot.quote,
