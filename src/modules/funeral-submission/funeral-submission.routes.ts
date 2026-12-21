@@ -15,6 +15,7 @@ import { apiKeyGuard } from '../../middlewares/apikey.middleware';
 import { revisionPanelGuard } from './revision-panel.guard';
 import { refreshRevisionToken } from './revision-token';
 import { FuneralSubmissionService } from './funeral-submission.service';
+import { urlAnexosDeBody } from './emission-url-anexos';
 
 type RevisionActorClaims = {
   empresaId?: number;
@@ -58,6 +59,8 @@ function emissionFromBody(
         : undefined,
     url_club_arys:
       body.url_club_arys != null ? String(body.url_club_arys) : undefined,
+    // Anexos del plan (iTop R-095690, Vida CAPRE): sin esto solo se veían en la pantalla de éxito.
+    url_anexos: urlAnexosDeBody(body.url_anexos),
     emittedAt:
       typeof body.emittedAt === 'string'
         ? body.emittedAt
