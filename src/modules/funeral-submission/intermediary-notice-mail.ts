@@ -16,12 +16,12 @@ export interface IntermediaryIds {
   cusuario?: string;
 }
 
-export interface IntermediaryNoticeOutcome {
+export type IntermediaryNoticeOutcome = {
   sent: boolean;
   skipped?: string;
   to?: string;
   error?: string;
-}
+};
 
 function nestBaseUrl(): string {
   return (process.env.NEST_API_URL || 'http://127.0.0.1:3002').replace(
