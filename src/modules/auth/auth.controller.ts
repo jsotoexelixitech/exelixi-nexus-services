@@ -9,6 +9,7 @@ import logger from '../../utils/logger';
 import {
   appendProductToUrl,
   resolveSsoFlowProduct,
+  withPersonasProductForTarget,
 } from '../../utils/flow-product';
 import {
   ADMIN_ROLE_ID,
@@ -590,7 +591,9 @@ export class AuthController {
 
       // No need to query empresa again, we already have empresaId and empresaNombre
 
-      const productHint = resolveSsoFlowProduct(metadata);
+      // Productos de personas con target propio (viajero-local, vida…): cadena de personas, no RCV.
+      const flowMetadata = withPersonasProductForTarget(target, metadata);
+      const productHint = resolveSsoFlowProduct(flowMetadata);
       const submodulo = await findSubmoduloForSsoTarget(target, {
         empresaId,
         product: productHint,
@@ -669,7 +672,7 @@ export class AuthController {
       // 5. Generar token din?mico con metadata
       const { generateSsoToken, buildAccessUrl } =
         await import('../../utils/tenant-token');
-      const product = resolveSsoFlowProduct(metadata, {
+      const product = resolveSsoFlowProduct(flowMetadata, {
         submoduloUrl: submodulo.url,
         submoduloNombre: submodulo.nombre,
       });
