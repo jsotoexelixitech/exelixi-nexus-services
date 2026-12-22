@@ -47,6 +47,7 @@ import app from '../../app';
 import * as repo from './cotizaciones-rc.repo';
 import * as nest from './cotizaciones-rc.nest';
 import {
+  armarCorreoRevision,
   correosRevision,
   decidirRevision,
   firmarCuerpo,
@@ -385,5 +386,98 @@ describe('revisión técnica · rutas', () => {
     expect((await firmado(ruta, {})).status).toBe(400);
     vi.mocked(repo.resolverRevision).mockResolvedValue(false);
     expect((await firmado(ruta, { actor })).status).toBe(409);
+  });
+
+  describe('actividad restringida (mesa técnica)', () => {
+    const conMesa = { ...datos([50_000, 100_000], 'I'), mesaTecnica: true };
+    const mesaCotizada = (x: Partial<FilaCotizacion> = {}) =>
+      fila({
+        estado: 'cotizada',
+        datos: conMesa,
+        revision: revisionEn({ requerida: false }),
+        ...x,
+      });
+
+  it('nace en_revision por actividad aunque la suma sea baja; sin la marca, cotizada', () => {
+    const r = decidirRevision(conMesa);
+    expect(r.estado).toBe('en_revision');
+    expect(r.revision).toMatchObject({ requerida: true, motivo: 'actividad' });
+    expect(decidirRevision(datos([50_000], 'I')).estado).toBe('cotizada');
+    expect(validarCotizacionNueva({ producto: 'rcg', datos: conMesa }).estado).toBe(
+      'en_revision',
+    );
+  });
+
+  it('el correo a Técnica dice actividad restringida', () => {
+    const c = armarCorreoRevision(fila(), 50_000, 't@lm.com', 'actividad');
+    expect(JSON.stringify(c)).toMatch(/actividad restringida/);
+  });
+
+  it('aprobar una cotizada con mesaTecnica sin resolver: la resuelve y deja el motivo', async () => {
+    const ruta = `/api/cotizaciones-rc/${CODIGO}/revision/aprobar`;
+    vi.mocked(repo.porCodigo)
+      .mockResolvedValueOnce(mesaCotizada())
+      .mockResolvedValueOnce(mesaCotizada());
+    vi.mocked(repo.resolverRevision).mockResolvedValue(true);
+    vi.mocked(nest.enviarCorreo).mockResolvedValue({ sent: true });
+    const res = await firmado(ruta, { actor });
+    expect(res.status).toBe(200);
+    const [, estado, revision] = vi.mocked(repo.resolverRevision).mock
+      .calls[0] as [string, string, { motivo: string; resolucion: { estado: string } }];
+    expect(estado).toBe('cotizada');
+    expect(revision.motivo).toBe('actividad');
+    expect(revision.resolucion.estado).toBe('aprobada');
+  });
+
+  it('rechazar una cotizada con mesaTecnica sin resolver', async () => {
+    vi.mocked(repo.porCodigo).mockResolvedValue(mesaCotizada());
+    vi.mocked(repo.resolverRevision).mockResolvedValue(true);
+    const res = await firmado(`/api/cotizaciones-rc/${CODIGO}/revision/rechazar`, {
+      actor,
+      motivo: 'Actividad no aceptada',
+    });
+    expect(res.status).toBe(200);
+    expect(vi.mocked(repo.resolverRevision).mock.calls[0][1]).toBe('rechazada');
+  });
+
+  it('no aprueba una cotizada sin mesaTecnica, ni una ya resuelta, vencida o con pago', async () => {
+    const ruta = `/api/cotizaciones-rc/${CODIGO}/revision/aprobar`;
+    const casos = [
+      fila({ estado: 'cotizada', datos: datos([50_000], 'I') }),
+      mesaCotizada({
+        revision: revisionEn({ resolucion: { estado: 'aprobada' } }),
+      }),
+      mesaCotizada({ expiraEn: new Date(Date.now() - 1000) }),
+      mesaCotizada({ pago: { intentos: [] } }),
+    ];
+    for (const f of casos) {
+      vi.mocked(repo.porCodigo).mockResolvedValue(f);
+      expect((await firmado(ruta, { actor })).status).toBe(409);
+    }
+    expect(repo.resolverRevision).not.toHaveBeenCalled();
+  });
+
+  it('el detalle de una cotizada con mesaTecnica sin resolver sale como en_revision', async () => {
+    vi.mocked(repo.porCodigo).mockResolvedValue(mesaCotizada());
+    const res = await request(app).get(`/api/cotizaciones-rc/${CODIGO}`).set(KEY);
+    expect(res.body.data.estado).toBe('en_revision');
+  });
+
+  it('no se paga con mesaTecnica sin aprobar; aprobada, sí pasa la validación', () => {
+    const o = { opcion: 'I' as const, limite: 50_000, prima: 1 };
+    expect(() => verificarOpcionPagable(o, null, 'USD', undefined, conMesa)).toThrow(/mesa técnica/);
+    expect(() =>
+      verificarOpcionPagable(o, revisionEn({ requerida: false }), 'USD', undefined, conMesa),
+    ).toThrow(/mesa técnica/);
+    expect(() =>
+      verificarOpcionPagable(
+        o,
+        revisionEn({ requerida: true, resolucion: { estado: 'aprobada' } }),
+        'USD',
+        undefined,
+        conMesa,
+      ),
+    ).not.toThrow();
+  });
   });
 });
