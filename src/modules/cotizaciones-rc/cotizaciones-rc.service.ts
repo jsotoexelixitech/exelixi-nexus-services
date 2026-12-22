@@ -48,6 +48,7 @@ import {
   MENSAJE_EN_REVISION,
   revisionDe,
   verificarOpcionPagable,
+  pendienteMesaTecnica,
   type RevisionCotizacion,
   armarPolizaGuardada,
   canalDe,
@@ -230,7 +231,9 @@ async function avisarRevisionPendiente(fila: FilaCotizacion): Promise<void> {
   const suma = revisionDe(fila.revision)?.suma ?? 0;
   for (const to of para) {
     try {
-      const r = await nest.enviarCorreo(armarCorreoRevision(fila, suma, to));
+      const r = await nest.enviarCorreo(
+        armarCorreoRevision(fila, suma, to, revisionDe(fila.revision)?.motivo),
+      );
       if (!r.sent) throw new Error(r.error || 'nest-api no envió el correo.');
     } catch (e) {
       logger.error(
@@ -296,15 +299,19 @@ async function resolverRevision(
       'Falta quién resuelve la revisión (actor): lo manda el servidor del cotizador.',
       400,
     );
-  if (fila.estado !== 'en_revision') {
+  // También se resuelven las cotizadas con actividad restringida que nunca pasaron por Técnica (guardadas antes de la regla).
+  const legada = pendienteMesaTecnica(fila);
+  if (fila.estado !== 'en_revision' && !legada) {
     throw new AppError(
       `La cotización ${fila.codigo} no está en revisión técnica (${fila.estado}).`,
       409,
     );
   }
   const previa = revisionDe(fila.revision);
+  const motivoRevision = previa?.motivo ?? (legada ? 'actividad' : undefined);
   const revision: RevisionCotizacion = {
     requerida: true,
+    ...(motivoRevision ? { motivo: motivoRevision } : {}),
     suma: previa?.suma ?? 0,
     ...(previa?.sumaUsd !== undefined ? { sumaUsd: previa.sumaUsd } : {}),
     ...(previa?.tasa !== undefined ? { tasa: previa.tasa } : {}),
@@ -515,7 +522,13 @@ export async function crearCheckout(codigoRaw: unknown, body: unknown) {
   }
   const b = esObj(body) ? body : {};
   const alt = alternativaDe(fila.datos, b.opcion);
-  verificarOpcionPagable(alt, fila.revision, fila.moneda);
+  verificarOpcionPagable(
+    alt,
+    fila.revision,
+    fila.moneda,
+    undefined,
+    fila.datos,
+  );
   const emisiones = emisionesDeOpcion(fila.datos, alt);
   // Tomador J/G: sin representante legal no se manda a pagar (el servidor no depende solo del front).
   const representante = representanteParaEmitir(fila, b.representante);

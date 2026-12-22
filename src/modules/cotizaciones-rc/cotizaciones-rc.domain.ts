@@ -1112,7 +1112,8 @@ export function aRespuesta(f: FilaCotizacion, conDatos = true) {
   return {
     codigo: f.codigo,
     producto: f.producto,
-    estado: f.estado,
+    // Cotizada con actividad restringida sin resolver: para el cotizador está «en revisión» (Técnica la puede resolver).
+    estado: pendienteMesaTecnica(f) ? 'en_revision' : f.estado,
     // Vencida = sin pagar y con los 15 días cumplidos: el cliente ya no puede traerla ni pagarla.
     vencida:
       vencida(f) && (f.estado === 'cotizada' || f.estado === 'pendiente_pago'),
@@ -1226,8 +1227,10 @@ export interface ResolucionRevision {
 }
 
 export interface RevisionCotizacion {
-  /** true = la suma superó el umbral al guardarla. */
+  /** true = la suma superó el umbral al guardarla o la actividad es restringida (mesa técnica). */
   requerida: boolean;
+  /** Por qué se pidió: suma sobre el umbral o actividad restringida. Sin dato (anteriores) = suma. */
+  motivo?: 'suma' | 'actividad';
   /** Suma de la cotización, en su moneda. */
   suma: number;
   /** Cotizaciones en Bs.: suma en dólares con la tasa BCV del día (null si no se pudo leer). */
@@ -1288,11 +1291,15 @@ export function decidirRevision(
       400,
     );
   }
-  const requerida = ref === null || ref > u.desde;
+  const porSuma = ref === null || ref > u.desde;
+  // Actividad restringida: el cotizador la marca en datos.mesaTecnica; nace en revisión igual que la de suma alta.
+  const porActividad = mesaTecnicaDe(datos);
+  const requerida = porSuma || porActividad;
   return {
     estado: requerida ? 'en_revision' : 'cotizada',
     revision: {
       requerida,
+      ...(requerida ? { motivo: porActividad ? ('actividad' as const) : ('suma' as const) } : {}),
       suma,
       ...(bs
         ? {
@@ -1305,6 +1312,28 @@ export function decidirRevision(
       solicitadaEn: ahora.toISOString(),
     },
   };
+}
+
+/** Actividad restringida: la cotización trae datos.mesaTecnica = true (sujeta a aprobación de la mesa técnica). */
+export const mesaTecnicaDe = (datos: unknown): boolean =>
+  esObj(datos) && datos.mesaTecnica === true;
+
+/**
+ * Cotizada con actividad restringida que nunca pasó por Técnica (guardada antes de la regla): sin resolución, sin pago ni
+ * póliza y sin vencer. Se trata como «en revisión» para que Técnica la pueda aprobar o rechazar.
+ */
+export function pendienteMesaTecnica(
+  f: Pick<FilaCotizacion, 'estado' | 'datos' | 'pago' | 'poliza' | 'revision' | 'expiraEn'>,
+  ahora: Date = new Date(),
+): boolean {
+  return (
+    f.estado === 'cotizada' &&
+    mesaTecnicaDe(f.datos) &&
+    !f.pago &&
+    !f.poliza &&
+    !vencida(f, ahora) &&
+    !revisionDe(f.revision)?.resolucion
+  );
 }
 
 export const MENSAJE_EN_REVISION =
@@ -1325,8 +1354,16 @@ export function verificarOpcionPagable(
   revision: unknown,
   moneda: unknown,
   u: UmbralesRevision = umbralesRevision(),
+  datos?: unknown,
 ): void {
   const r = revisionDe(revision);
+  // Actividad restringida: tampoco se paga sin la aprobación de la mesa técnica (aunque no tenga revisión guardada).
+  if (mesaTecnicaDe(datos) && r?.resolucion?.estado !== 'aprobada') {
+    throw new AppError(
+      'La actividad es restringida y requiere la aprobación de la mesa técnica de La Mundial.',
+      409,
+    );
+  }
   if (!r) return;
   const ref = aDolares(alt.limite, moneda, r.tasa);
   if (ref !== null && ref > u.maxima) {
@@ -1360,6 +1397,7 @@ export function revisionPublica(v: unknown) {
   if (!r) return null;
   return {
     requerida: r.requerida,
+    motivo: r.motivo ?? null,
     suma: r.suma,
     sumaUsd: r.sumaUsd ?? null,
     desde: r.desde,
@@ -1405,6 +1443,7 @@ export function armarCorreoRevision(
   >,
   suma: number,
   to: string,
+  motivo: 'suma' | 'actividad' = 'suma',
 ): Obj {
   const producto = nombreProductoDe(f);
   return {
@@ -1415,7 +1454,9 @@ export function armarCorreoRevision(
       eyebrow: 'Revisión técnica',
       title: 'Cotización pendiente de revisión técnica',
       intro:
-        `La cotización ${f.codigo} (${producto}) superó el umbral de revisión y espera la decisión del área Técnica. ` +
+        (motivo === 'actividad'
+          ? `La cotización ${f.codigo} (${producto}) tiene una actividad restringida y espera la aprobación de la mesa técnica. `
+          : `La cotización ${f.codigo} (${producto}) superó el umbral de revisión y espera la decisión del área Técnica. `) +
         'Entra al cotizador, módulo Cotizaciones, filtro «En revisión», para aprobarla o rechazarla.',
       fields: [
         { label: 'Cotización', value: f.codigo },
