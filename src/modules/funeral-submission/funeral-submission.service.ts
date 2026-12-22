@@ -6,6 +6,10 @@ import { buildFuneralCheckoutPatch } from './funeral-checkout-patch';
 import { sendFuneralPaymentLinkEmail } from './funeral-approval-mail';
 import { sendFuneralReviewAlertEmail } from './funeral-review-mail';
 import { sendFuneralRejectedEmail } from './funeral-rejected-mail';
+import {
+  sendIntermediaryReviewNotice,
+  type IntermediaryReviewState,
+} from './intermediary-notice-mail';
 
 export type FuneralSubmissionStatus =
   | 'pending'
@@ -163,7 +167,39 @@ function formatRow(row: {
   };
 }
 
+/** Número corto de solicitud para el aviso al intermediario. */
+function solicitudCorta(id: string): string {
+  return id.replace(/-/g, '').slice(0, 8).toUpperCase();
+}
+
 export class FuneralSubmissionService {
+  /**
+   * R-100444: aviso informativo al intermediario que emite (nunca al tomador).
+   * Jamás lanza: un fallo solo queda en el resultado y en el log.
+   */
+  private async notifyIntermediary(
+    estado: IntermediaryReviewState,
+    row: {
+      id: string;
+      snapshot: unknown;
+      tomadorNombre?: string | null;
+      planName?: string | null;
+    },
+  ) {
+    try {
+      return await sendIntermediaryReviewNotice({
+        estado,
+        snapshot: row.snapshot,
+        solicitud: solicitudCorta(row.id),
+        tomadorNombre: row.tomadorNombre ?? undefined,
+        planName: row.planName ?? undefined,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return { sent: false, error: msg };
+    }
+  }
+
   /** Correos a mesa técnica; si la lista está vacía deja aviso en el snapshot. */
   private async notifyReviewers(
     id: string,
@@ -193,8 +229,19 @@ export class FuneralSubmissionService {
         return { to, sent: mail.sent, error: mail.error };
       }),
     );
+    const intermediaryNotice = await this.notifyIntermediary('en_revision', {
+      id,
+      snapshot,
+      tomadorNombre: input.tomadorNombre,
+      planName: input.planName,
+    });
     const withAlerts = {
       ...asSnapshot(snapshot),
+      intermediaryNotice: {
+        estado: 'en_revision',
+        notifiedAt: new Date().toISOString(),
+        ...intermediaryNotice,
+      },
       reviewAlerts: {
         emails,
         notifiedAt: new Date().toISOString(),
@@ -367,6 +414,11 @@ export class FuneralSubmissionService {
 
     const reviewedBy = clipReviewedBy(opts.reviewedBy);
     const reviewedAt = new Date();
+    // La aprobación automática por puntaje (verde) no pasó por mesa: no se avisa al intermediario.
+    const intermediaryNotice =
+      reviewedBy === 'auto-score'
+        ? undefined
+        : await this.notifyIntermediary('aprobada', existing);
     const row = await prisma.funeralSubmission.update({
       where: { id },
       data: {
@@ -386,6 +438,7 @@ export class FuneralSubmissionService {
             paymentEmailTo: existing.tomadorEmail,
             paymentEmailSent: mail.sent,
             paymentEmailError: mail.error,
+            ...(intermediaryNotice ? { intermediaryNotice } : {}),
           },
         } as Prisma.InputJsonValue,
       },
@@ -432,6 +485,10 @@ export class FuneralSubmissionService {
       }
     }
 
+    const intermediaryNotice = await this.notifyIntermediary(
+      'no_aprobada',
+      existing,
+    );
     const row = await prisma.funeralSubmission.update({
       where: { id },
       data: {
@@ -449,6 +506,7 @@ export class FuneralSubmissionService {
             clientEmailTo: to || undefined,
             clientEmailSent: clientMail?.sent ?? false,
             clientEmailError: clientMail?.error,
+            intermediaryNotice,
           },
         } as Prisma.InputJsonValue,
       },
