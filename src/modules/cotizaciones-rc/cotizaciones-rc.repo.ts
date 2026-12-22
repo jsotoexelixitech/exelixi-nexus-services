@@ -64,7 +64,10 @@ export interface FiltroLista {
  */
 export async function listar(f: FiltroLista): Promise<FilaCotizacion[]> {
   return prisma.$queryRaw<FilaCotizacion[]>`
-    SELECT crc_id AS id, crc_codigo AS codigo, crc_producto AS producto, crc_estado AS estado, crc_origen AS origen,
+    SELECT crc_id AS id, crc_codigo AS codigo, crc_producto AS producto,
+      CASE WHEN crc_estado = 'cotizada' AND (crc_datos->>'mesaTecnica') = 'true' AND (crc_pago IS NULL OR crc_pago = 'null'::jsonb) AND (crc_poliza IS NULL OR crc_poliza = 'null'::jsonb)
+                AND crc_expira_en > CURRENT_TIMESTAMP AND jsonb_typeof(crc_revision->'resolucion') IS DISTINCT FROM 'object'
+           THEN 'en_revision' ELSE crc_estado END AS estado, crc_origen AS origen,
       crc_tomador_nombre AS "tomadorNombre", crc_tomador_documento AS "tomadorDocumento",
       crc_tomador_correo AS "tomadorCorreo", crc_moneda AS moneda, crc_opcion AS opcion, NULL::jsonb AS datos,
       crc_pago AS pago, crc_poliza AS poliza, crc_error AS error, crc_correo_poliza AS "correoPoliza", crc_creador AS creador, crc_revision AS revision, crc_expira_en AS "expiraEn",
@@ -78,7 +81,10 @@ export async function listar(f: FiltroLista): Promise<FilaCotizacion[]> {
       AND (${f.codigo}::text IS NULL OR crc_codigo ILIKE '%' || ${f.codigo}::text || '%')
       AND (${f.texto}::text IS NULL OR crc_tomador_nombre ILIKE '%' || ${f.texto}::text || '%'
            OR crc_tomador_documento ILIKE '%' || ${f.texto}::text || '%')
-      AND (${f.estado}::text IS NULL OR crc_estado = ${f.estado}::text)
+      AND (${f.estado}::text IS NULL OR crc_estado = ${f.estado}::text
+           OR (${f.estado}::text = 'en_revision' AND crc_estado = 'cotizada' AND (crc_datos->>'mesaTecnica') = 'true'
+               AND (crc_pago IS NULL OR crc_pago = 'null'::jsonb) AND (crc_poliza IS NULL OR crc_poliza = 'null'::jsonb) AND crc_expira_en > CURRENT_TIMESTAMP
+               AND jsonb_typeof(crc_revision->'resolucion') IS DISTINCT FROM 'object'))
       AND (${f.desde}::text IS NULL OR crc_created_at >= (${f.desde}::text)::date)
       AND (${f.hasta}::text IS NULL OR crc_created_at < (${f.hasta}::text)::date + 1)
     ORDER BY crc_created_at DESC
@@ -318,6 +324,11 @@ export async function resolverRevision(
                              THEN CURRENT_TIMESTAMP + make_interval(days => ${DIAS_VIGENCIA}::int)
                              ELSE crc_expira_en END,
         crc_updated_at = CURRENT_TIMESTAMP
-    WHERE crc_codigo = ${codigo} AND crc_estado = 'en_revision'`;
+    WHERE crc_codigo = ${codigo}
+      AND (crc_estado = 'en_revision'
+           OR (crc_estado = 'cotizada'
+               AND (crc_datos->>'mesaTecnica') = 'true' AND (crc_pago IS NULL OR crc_pago = 'null'::jsonb) AND (crc_poliza IS NULL OR crc_poliza = 'null'::jsonb)
+               AND crc_expira_en > CURRENT_TIMESTAMP
+               AND jsonb_typeof(crc_revision->'resolucion') IS DISTINCT FROM 'object'))`;
   return n > 0;
 }
