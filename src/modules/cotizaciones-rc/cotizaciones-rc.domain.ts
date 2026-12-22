@@ -106,6 +106,11 @@ export interface CreadorCotizacion {
   nombre: string | null;
   login: string | null;
   canal: string | null;
+  /**
+   * Intermediario con el que se emite cuando el usuario del SSO no trae productor propio o es de Técnica y eligió otro
+   * (ya validado por el servidor del cotizador, que firma el body). Manda sobre `cproductor` al emitir.
+   */
+  intermediario?: { cproductor: number; nombre: string | null };
 }
 
 const textoONull = (v: unknown, max: number): string | null =>
@@ -130,8 +135,13 @@ export function creadorDe(v: unknown): CreadorCotizacion | null {
     login: textoONull(v.login, 80),
     canal: textoONull(v.canal, 150),
   };
-  return c.cusuario || c.cproductor ? c : null;
+  const i = esObj(v.intermediario) ? enteroPositivo(v.intermediario.cproductor) : null;
+  if (i) c.intermediario = { cproductor: i, nombre: textoONull((v.intermediario as Obj).nombre, 150) };
+  return c.cusuario || c.cproductor || c.intermediario ? c : null;
 }
+
+/** Productor con el que se emite: el intermediario elegido o, si no, el del usuario del SSO. */
+const productorDeCreador = (c: CreadorCotizacion): number | null => c.intermediario?.cproductor ?? c.cproductor;
 
 /**
  * Productor y usuario de la emisión: los del intermediario que cotizó. Cotización web: nada (el body ya trae el
@@ -141,7 +151,7 @@ export function actorDeEmision(creador: unknown): Obj {
   const c = creadorDe(creador);
   if (!c) return {};
   return {
-    ...(c.cproductor ? { productor: c.cproductor } : {}),
+    ...(productorDeCreador(c) ? { productor: productorDeCreador(c) } : {}),
     ...(c.cusuario
       ? {
           cusuario: /^\d{1,10}$/.test(c.cusuario)
@@ -165,7 +175,7 @@ export function emitidaPorDe(creador: unknown): EmitidaPor {
     ? {
         modo: 'intermediario',
         nombre: c.nombre ?? c.canal,
-        cproductor: c.cproductor,
+        cproductor: productorDeCreador(c),
       }
     : { modo: 'web', nombre: null, cproductor: null };
 }

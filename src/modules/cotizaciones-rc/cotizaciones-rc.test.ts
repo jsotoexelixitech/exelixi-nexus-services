@@ -2010,6 +2010,22 @@ describe('cotizaciones-rc · SSO de Sys2000 (intermediario que cotiza)', () => {
     expect(actorDeEmision(null)).toEqual({});
   });
 
+  it('intermediario elegido (SSO sin productor o Técnica): la póliza se emite con él y no con el productor del body (80080) ni el del token', () => {
+    const elegido = { cproductor: 2020, nombre: 'CORREDORES XYZ' };
+    // Usuario del SSO sin productor en el token: el body trae el 80080 por defecto y no debe prevalecer.
+    const sinProductor = { ...CREADOR, cproductor: null, intermediario: elegido };
+    expect(creadorDe(sinProductor)).toEqual(sinProductor);
+    expect({ productor: 80080, ...actorDeEmision(sinProductor) }).toMatchObject({ productor: 2020, cusuario: 20364172 });
+    expect(emitidaPorDe(sinProductor)).toEqual({ modo: 'intermediario', nombre: 'ANA PÉREZ', cproductor: 2020 });
+    // Técnica con productor propio que eligió otro: manda el elegido.
+    expect(actorDeEmision({ ...CREADOR, intermediario: elegido }).productor).toBe(2020);
+    // Un intermediario mal formado se descarta y queda el productor del token; sin elección, como siempre.
+    expect(actorDeEmision({ ...CREADOR, intermediario: { cproductor: 'x' } }).productor).toBe(1051);
+    expect(creadorDe({ ...CREADOR, intermediario: { cproductor: 0 } })).toEqual(CREADOR);
+    // Cotización pública (sin creador): el body del cotizador con 80080 queda tal cual.
+    expect(actorDeEmision(null)).toEqual({});
+  });
+
   it('«Emitida por» sin login, correo ni cusuario', () => {
     expect(emitidaPorDe(CREADOR)).toEqual({
       modo: 'intermediario',
