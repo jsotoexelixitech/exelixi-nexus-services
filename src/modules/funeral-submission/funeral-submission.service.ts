@@ -233,19 +233,8 @@ export class FuneralSubmissionService {
         return { to, sent: mail.sent, error: mail.error };
       }),
     );
-    const intermediaryNotice = await this.notifyIntermediary('en_revision', {
-      id,
-      snapshot,
-      tomadorNombre: input.tomadorNombre,
-      planName: input.planName,
-    });
     const withAlerts = {
       ...asSnapshot(snapshot),
-      intermediaryNotice: {
-        estado: 'en_revision',
-        notifiedAt: new Date().toISOString(),
-        ...intermediaryNotice,
-      },
       reviewAlerts: {
         emails,
         notifiedAt: new Date().toISOString(),

@@ -145,7 +145,7 @@ describe('disparadores en FuneralSubmissionService', () => {
       .filter(([u]) => String(u).includes('intermediary-review-notice'))
       .map(([, init]) => JSON.parse(init.body));
 
-  it('create → mesa técnica (notifyReviewers) avisa "en_revision"', async () => {
+  it('create → mesa técnica (notifyReviewers) NO avisa al intermediario', async () => {
     fetchMock.mockResolvedValue(nestOk());
     (prisma.funeralSubmission.create as unknown as Mock).mockResolvedValue(fila() as never);
     await new FuneralSubmissionService().create({
@@ -162,9 +162,7 @@ describe('disparadores en FuneralSubmissionService', () => {
       notifyReviewers: true,
       reviewerEmails: ['tecnico@lamundial.com'],
     });
-    const a = avisos();
-    expect(a).toHaveLength(1);
-    expect(a[0]).toMatchObject({ estado: 'en_revision', solicitud: '1234ABCD', tomadorNombre: 'Maria Perez' });
+    expect(avisos()).toHaveLength(0);
   });
 
   it('un fallo del aviso no rompe la creación', async () => {
