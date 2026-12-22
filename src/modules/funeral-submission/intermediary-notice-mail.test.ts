@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 
 vi.mock('../../config/prisma', () => ({
   default: { funeralSubmission: { create: vi.fn(), update: vi.fn(), findFirst: vi.fn() } },
@@ -75,7 +75,7 @@ beforeEach(() => {
   process.env.NEST_API_KEY = 'k';
   fetchMock.mockReset();
   vi.stubGlobal('fetch', fetchMock);
-  vi.mocked(prisma.funeralSubmission.update as never).mockImplementation(
+  (prisma.funeralSubmission.update as unknown as Mock).mockImplementation(
     (async (a: { data: Record<string, unknown> }) => ({ ...fila(), ...a.data, snapshotJson: a.data.snapshotJson ?? snapshot })) as never,
   );
 });
@@ -147,7 +147,7 @@ describe('disparadores en FuneralSubmissionService', () => {
 
   it('create → mesa técnica (notifyReviewers) avisa "en_revision"', async () => {
     fetchMock.mockResolvedValue(nestOk());
-    vi.mocked(prisma.funeralSubmission.create as never).mockResolvedValue(fila() as never);
+    (prisma.funeralSubmission.create as unknown as Mock).mockResolvedValue(fila() as never);
     await new FuneralSubmissionService().create({
       empresaId: 1,
       sessionId: 's1',
@@ -169,7 +169,7 @@ describe('disparadores en FuneralSubmissionService', () => {
 
   it('un fallo del aviso no rompe la creación', async () => {
     fetchMock.mockRejectedValue(new Error('caído'));
-    vi.mocked(prisma.funeralSubmission.create as never).mockResolvedValue(fila() as never);
+    (prisma.funeralSubmission.create as unknown as Mock).mockResolvedValue(fila() as never);
     await expect(
       new FuneralSubmissionService().create({
         empresaId: 1,
@@ -186,9 +186,9 @@ describe('disparadores en FuneralSubmissionService', () => {
   });
 
   function prepararAprobacion() {
-    vi.mocked(prisma.funeralSubmission.findFirst as never).mockResolvedValue(fila() as never);
-    vi.mocked(inferModuloGroupId as never).mockResolvedValue(1 as never);
-    vi.mocked(startCheckoutLink as never).mockResolvedValue({
+    (prisma.funeralSubmission.findFirst as unknown as Mock).mockResolvedValue(fila() as never);
+    (inferModuloGroupId as unknown as Mock).mockResolvedValue(1 as never);
+    (startCheckoutLink as unknown as Mock).mockResolvedValue({
       checkoutUrl: 'https://pago.test/x',
       sid: 'sid1',
     } as never);
@@ -214,7 +214,7 @@ describe('disparadores en FuneralSubmissionService', () => {
 
   it('rechazo avisa "no_aprobada"', async () => {
     fetchMock.mockResolvedValue(nestOk());
-    vi.mocked(prisma.funeralSubmission.findFirst as never).mockResolvedValue(fila() as never);
+    (prisma.funeralSubmission.findFirst as unknown as Mock).mockResolvedValue(fila() as never);
     await new FuneralSubmissionService().reject('1234abcd-0000-0000-0000-000000000000', {
       reviewedBy: 'tecnico',
       reason: 'x',
