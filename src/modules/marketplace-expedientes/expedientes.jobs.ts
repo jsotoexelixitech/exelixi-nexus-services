@@ -112,6 +112,18 @@ export async function ejecutarJob(
         ? `${fecha}~manual~${ahora.getTime()}`
         : fecha;
 
+  // Comprobar antes de insertar: tras cada reinicio el candado en memoria (yaCorrio) se pierde y todas las tareas
+  // del día intentan registrarse otra vez; insertar a ciegas hace fallar la restricción única, y Prisma escribe
+  // "prisma:error" en el log aunque aquí se capture (el monitor lo avisaba como error crítico, ~3 por reinicio).
+  // El P2002 de abajo sigue siendo la red ante dos instancias que llegan a la vez.
+  const yaRegistrada = await prisma.mktExpedienteJobRun.findFirst({
+    where: { job, fecha: clave },
+    select: { id: true },
+  });
+  if (yaRegistrada) {
+    return { job, fecha: clave, omitido: true, motivo: 'ya_ejecutado_hoy' };
+  }
+
   let runId: number;
   try {
     const run = await prisma.mktExpedienteJobRun.create({
