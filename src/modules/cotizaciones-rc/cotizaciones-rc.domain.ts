@@ -135,13 +135,20 @@ export function creadorDe(v: unknown): CreadorCotizacion | null {
     login: textoONull(v.login, 80),
     canal: textoONull(v.canal, 150),
   };
-  const i = esObj(v.intermediario) ? enteroPositivo(v.intermediario.cproductor) : null;
-  if (i) c.intermediario = { cproductor: i, nombre: textoONull((v.intermediario as Obj).nombre, 150) };
+  const i = esObj(v.intermediario)
+    ? enteroPositivo(v.intermediario.cproductor)
+    : null;
+  if (i)
+    c.intermediario = {
+      cproductor: i,
+      nombre: textoONull((v.intermediario as Obj).nombre, 150),
+    };
   return c.cusuario || c.cproductor || c.intermediario ? c : null;
 }
 
 /** Productor con el que se emite: el intermediario elegido o, si no, el del usuario del SSO. */
-const productorDeCreador = (c: CreadorCotizacion): number | null => c.intermediario?.cproductor ?? c.cproductor;
+const productorDeCreador = (c: CreadorCotizacion): number | null =>
+  c.intermediario?.cproductor ?? c.cproductor;
 
 /**
  * Productor y usuario de la emisión: los del intermediario que cotizó. Cotización web: nada (el body ya trae el
@@ -329,6 +336,30 @@ export function emisionesDeOpcion(datos: unknown, alt: Alternativa): Obj[] {
       409,
     );
   }
+  // La vigencia viaja en el body (`meses`): solo los plazos del cotizador; nada más llega a nest-api.
+  if (
+    es.some(
+      (e) =>
+        e.meses !== undefined &&
+        e.meses !== 12 &&
+        mesesDeEmision(e) === undefined,
+    )
+  ) {
+    throw new AppError(
+      'La vigencia de emisión de la cotización no es válida (1, 2, 3, 6 o 12 meses).',
+      409,
+    );
+  }
+  // Sis2000 fracciona sobre 12 meses: con otra vigencia las cuotas pasarían del fin de la póliza. Un solo pago.
+  if (
+    frecuencias[0] !== 'A' &&
+    es.some((e) => mesesDeEmision(e) !== undefined)
+  ) {
+    throw new AppError(
+      'Con vigencia distinta de 12 meses el pago es en una sola cuota: la cotización trae una frecuencia de pago en cuotas. Hay que cotizar de nuevo.',
+      409,
+    );
+  }
   return es;
 }
 
@@ -345,6 +376,44 @@ function primasPorCoberturaCuadran(e: Obj): boolean {
     Math.max(0.01, coberturas.length * 0.005) + 1e-9
   );
 }
+
+/** Vigencias del cotizador menores a un año, en meses: mensual, bimensual, trimestral y semestral. */
+export const MESES_VIGENCIA = [1, 2, 3, 6];
+
+/**
+ * Meses de vigencia que la cotización fijó en el body de emisión (nest-api `meses`: fhasta = fdesde + meses).
+ * undefined = un año (sin `meses`, o 12).
+ */
+export function mesesDeEmision(e: Obj | undefined): number | undefined {
+  const m = e?.meses;
+  return typeof m === 'number' && MESES_VIGENCIA.includes(m) ? m : undefined;
+}
+
+/**
+ * Meses de vigencia de una póliza de la opción según su body de emisión guardado: el del ramo o, sin ramo (una sola
+ * póliza), el único. undefined = un año.
+ */
+export function mesesDePoliza(
+  datos: unknown,
+  opcion: unknown,
+  cramo?: number,
+): number | undefined {
+  const emisiones =
+    esObj(datos) && esObj(datos.emisiones) ? datos.emisiones : {};
+  const v: unknown = emisiones[String(opcion)];
+  const bodies = (Array.isArray(v) ? v : [v]).filter(esObj);
+  return mesesDeEmision(
+    cramo == null
+      ? bodies.length === 1
+        ? bodies[0]
+        : undefined
+      : bodies.find((b) => Number(b.cramo) === cramo),
+  );
+}
+
+/** «3 meses» / «1 mes». */
+export const textoMeses = (meses: number): string =>
+  `${meses} ${meses === 1 ? 'mes' : 'meses'}`;
 
 /** Opción de una sola póliza (RCG): su body de emisión. */
 export const emisionDeOpcion = (datos: unknown, alt: Alternativa): Obj =>
@@ -1527,7 +1596,9 @@ export function decidirRevision(
     estado: requerida ? 'en_revision' : 'cotizada',
     revision: {
       requerida,
-      ...(requerida ? { motivo: porActividad ? ('actividad' as const) : ('suma' as const) } : {}),
+      ...(requerida
+        ? { motivo: porActividad ? ('actividad' as const) : ('suma' as const) }
+        : {}),
       suma,
       ...(bs
         ? {
@@ -1551,7 +1622,10 @@ export const mesaTecnicaDe = (datos: unknown): boolean =>
  * póliza y sin vencer. Se trata como «en revisión» para que Técnica la pueda aprobar o rechazar.
  */
 export function pendienteMesaTecnica(
-  f: Pick<FilaCotizacion, 'estado' | 'datos' | 'pago' | 'poliza' | 'revision' | 'expiraEn'>,
+  f: Pick<
+    FilaCotizacion,
+    'estado' | 'datos' | 'pago' | 'poliza' | 'revision' | 'expiraEn'
+  >,
   ahora: Date = new Date(),
 ): boolean {
   return (
