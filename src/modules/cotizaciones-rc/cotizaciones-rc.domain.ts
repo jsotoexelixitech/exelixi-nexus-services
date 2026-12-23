@@ -350,13 +350,12 @@ export function emisionesDeOpcion(datos: unknown, alt: Alternativa): Obj[] {
       409,
     );
   }
-  // Sis2000 fracciona sobre 12 meses: con otra vigencia las cuotas pasarían del fin de la póliza. Un solo pago.
-  if (
-    frecuencias[0] !== 'A' &&
-    es.some((e) => mesesDeEmision(e) !== undefined)
-  ) {
+  // Con frecuencia de pago cada pago compra un periodo de póliza: la vigencia es la del periodo (semestral 6 meses,
+  // trimestral 3, mensual 1). Otra vigencia (o ninguna: cotización anterior a esta regla) no se cobra ni se emite.
+  const mesesPeriodo = mesesDeFrecuencia(frecuencias[0]);
+  if (mesesPeriodo !== undefined && es.some((e) => e.meses !== mesesPeriodo)) {
     throw new AppError(
-      'Con vigencia distinta de 12 meses el pago es en una sola cuota: la cotización trae una frecuencia de pago en cuotas. Hay que cotizar de nuevo.',
+      `La vigencia de la cotización no corresponde a su frecuencia de pago (${NOMBRE_FRECUENCIA[frecuencias[0]]}: ${textoMeses(mesesPeriodo)}). Hay que cotizar de nuevo.`,
       409,
     );
   }
@@ -420,9 +419,9 @@ export const emisionDeOpcion = (datos: unknown, alt: Alternativa): Obj =>
   emisionesDeOpcion(datos, alt)[0];
 
 /**
- * Frecuencias de pago del cotizador y recibos que genera cada una en Sis2000 (nest-api riesgos-generales/emision,
- * `ifrecuencia`). La póliza siempre es anual: cambia cuántos recibos tiene y cuánto se cobra ahora (la 1.ª cuota).
- * Bimensual no existe en Sis2000.
+ * Frecuencias de pago del cotizador y cuotas del año de cada una. Cada pago compra un periodo de póliza: la póliza
+ * sale con vigencia de 12 / cuotas meses (semestral 6, trimestral 3, mensual 1) y un solo recibo por la cuota de ese
+ * periodo (ver bodyDeEmision). Bimensual no existe en Sis2000.
  */
 export const CUOTAS_FRECUENCIA: Record<string, number> = {
   A: 1,
@@ -441,6 +440,41 @@ export const NOMBRE_FRECUENCIA: Record<string, string> = {
 export const frecuenciaDeEmision = (e: Obj): string =>
   e.ifrecuencia == null ? 'A' : String(e.ifrecuencia);
 
+/** Meses de póliza que compra cada pago con la frecuencia: S 6, T 3, M 1. undefined = anual (u otra: sin periodo). */
+export function mesesDeFrecuencia(ifrecuencia: string): number | undefined {
+  const cuotas = CUOTAS_FRECUENCIA[ifrecuencia] ?? 1;
+  return cuotas > 1 ? 12 / cuotas : undefined;
+}
+
+/** Cuota de una cobertura, regla de sp_emision_condominio_nexus: ROUND(prima / cuotas, 2), en céntimos enteros. */
+function cuotaCentimos(prima: unknown, n: number): number {
+  const p = Number(prima);
+  // La prima de la cobertura a dos decimales, como la guarda nest-api antes de llamar al SP.
+  const cts = Number.isFinite(p) && p > 0 ? Math.round(redondear(p) * 100) : 0;
+  return Math.floor((2 * cts + n) / (2 * n));
+}
+
+/**
+ * Body que se manda a nest-api. Anual (o contrato corto de RCP / RCE, que va con `meses` y pago único): el guardado,
+ * tal cual. Con frecuencia de pago (S, T, M) se emite el periodo que se cobró: `ifrecuencia` A (un solo recibo; el SP
+ * no se toca), `meses` = 12 / cuotas y la prima de cada cobertura igual a su cuota, así el recibo suma exactamente lo
+ * cobrado (primeraCuota). Las sumas aseguradas no cambian.
+ */
+export function bodyDeEmision(e: Obj): Obj {
+  const cuotas = CUOTAS_FRECUENCIA[frecuenciaDeEmision(e)] ?? 1;
+  if (cuotas <= 1) return e;
+  const coberturas: unknown[] = Array.isArray(e.coberturas) ? e.coberturas : [];
+  return {
+    ...e,
+    ifrecuencia: 'A',
+    meses: 12 / cuotas,
+    coberturas: coberturas.map((c) =>
+      esObj(c) ? { ...c, prima: cuotaCentimos(c.prima, cuotas) / 100 } : c,
+    ),
+    prima_total: primeraCuota(e, cuotas),
+  };
+}
+
 /**
  * 1.ª cuota de una póliza con la regla de sp_emision_condominio_nexus: cada cobertura paga ROUND(prima / cuotas, 2)
  * y la última cuota absorbe el ajuste. Es el monto del primer recibo que genera Sis2000, no prima / cuotas sobre el
@@ -451,15 +485,10 @@ export function primeraCuota(emision: Obj, cuotas: number): number {
   const coberturas: unknown[] = Array.isArray(emision.coberturas)
     ? emision.coberturas
     : [];
-  const centimos = coberturas.reduce<number>((t, c) => {
-    const prima = esObj(c) ? Number(c.prima) : 0;
-    // La prima de la cobertura a dos decimales, como la guarda nest-api antes de llamar al SP.
-    const cts =
-      Number.isFinite(prima) && prima > 0
-        ? Math.round(redondear(prima) * 100)
-        : 0;
-    return t + Math.floor((2 * cts + n) / (2 * n));
-  }, 0);
+  const centimos = coberturas.reduce<number>(
+    (t, c) => t + cuotaCentimos(esObj(c) ? c.prima : 0, n),
+    0,
+  );
   return centimos / 100;
 }
 
@@ -474,8 +503,8 @@ export interface CobroDeOpcion {
 }
 
 /**
- * Anual: se cobra la prima de la opción, como siempre. Con cuotas (S, T, M): la 1.ª cuota de cada póliza; el resto
- * queda en los recibos siguientes de Sis2000.
+ * Anual: se cobra la prima de la opción, como siempre. Con frecuencia de pago (S, T, M): la cuota del periodo de cada
+ * póliza, que es por lo que se emite (bodyDeEmision).
  */
 export function cobroDeOpcion(
   emisiones: Obj[],
@@ -503,10 +532,11 @@ export function cobroDeOpcion(
 }
 
 /**
- * Emisión con cuotas: lo que respondió nest-api tiene que ser lo que se cobró. Devuelve el motivo si no lo es (el pago
- * no se aplica entonces al recibo de forma automática: la cobranza no compara el monto con el recibo); null si coincide.
- *  - Sin `ifrecuencia` en la respuesta, u otra: un nest-api anterior emite anual, con un solo recibo por toda la prima.
- *  - El primer recibo tiene que ser la 1.ª cuota. Margen del 1 % por redondeo: un recibo anual es al menos el doble.
+ * Emisión con frecuencia de pago: lo que respondió nest-api tiene que ser lo que se cobró. Devuelve el motivo si no lo
+ * es (el pago no se aplica entonces al recibo de forma automática: la cobranza no compara el monto con el recibo); null
+ * si coincide.
+ *  - La póliza del periodo sale con un solo recibo: nest-api tiene que responder `ifrecuencia` A (bodyDeEmision).
+ *  - Ese recibo tiene que ser la cuota cobrada. Margen del 1 % por redondeo: un recibo anual es al menos el doble.
  */
 export function desajusteDeCuota(
   emitida: { ifrecuencia?: string; primaRecibo?: number },
@@ -514,15 +544,15 @@ export function desajusteDeCuota(
   cuota: number,
 ): string | null {
   const nombre = NOMBRE_FRECUENCIA[ifrecuencia] ?? ifrecuencia;
-  if (emitida.ifrecuencia !== ifrecuencia) {
-    return `La póliza no salió con la frecuencia de pago cobrada (${nombre}): el pago no se aplicó al recibo; hay que revisarla.`;
+  if (emitida.ifrecuencia !== 'A') {
+    return `La póliza no salió con un solo recibo por el periodo cobrado (pago ${nombre}): el pago no se aplicó al recibo; hay que revisarla.`;
   }
   const recibo = Number(emitida.primaRecibo);
   const centimos = (n: number): number => Math.round(n * 100);
   // 1 % de la cuota, al menos un céntimo (en céntimos enteros: sin errores de coma flotante).
   const margen = Math.max(1, Math.floor(centimos(cuota) / 100));
   if (!(recibo > 0) || Math.abs(centimos(recibo) - centimos(cuota)) > margen) {
-    return `El primer recibo (${recibo > 0 ? recibo : 'sin monto'}) no es la 1.ª cuota cobrada (${cuota}, pago ${nombre}): el pago no se aplicó; hay que revisarlo.`;
+    return `El recibo (${recibo > 0 ? recibo : 'sin monto'}) no es la cuota cobrada (${cuota}, pago ${nombre}): el pago no se aplicó; hay que revisarlo.`;
   }
   return null;
 }
@@ -532,8 +562,8 @@ export const montoTexto = (monto: number, moneda: 'USD' | 'BS'): string =>
   `${moneda === 'BS' ? 'Bs.' : 'USD'} ${monto.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
 /**
- * Texto de la línea del pago cuando se cobra una cuota: deja a la vista la frecuencia, que es la 1.ª cuota y la
- * prima anual de la póliza. Vacío si el pago es anual (la línea queda como siempre).
+ * Texto de la línea del pago cuando se cobra una cuota: deja a la vista la frecuencia, la vigencia que compra ese
+ * pago y la prima anual. Vacío si el pago es anual (la línea queda como siempre).
  */
 export function textoCuota(
   cobro: Pick<CobroDeOpcion, 'ifrecuencia' | 'cuotas'>,
@@ -541,7 +571,7 @@ export function textoCuota(
   moneda: 'USD' | 'BS',
 ): string {
   if (cobro.cuotas <= 1) return '';
-  return `1.ª cuota de ${cobro.cuotas} · pago ${NOMBRE_FRECUENCIA[cobro.ifrecuencia] ?? ''} · prima anual ${montoTexto(primaAnual, moneda)}`;
+  return `Cuota ${NOMBRE_FRECUENCIA[cobro.ifrecuencia] ?? ''} · vigencia ${textoMeses(12 / cobro.cuotas)} · prima anual ${montoTexto(primaAnual, moneda)}`;
 }
 
 /** Nombre del producto de cada ramo del cotizador (líneas del pago y correo de la póliza). */
@@ -1152,7 +1182,7 @@ function camposPrima(
     ...campos,
     {
       label: 'Forma de pago',
-      value: `${nombre ? `${nombre.charAt(0).toUpperCase()}${nombre.slice(1)} · ` : ''}${cuotas} cuotas · 1.ª cuota: ${monto(primera)}`,
+      value: `${nombre ? `${nombre.charAt(0).toUpperCase()}${nombre.slice(1)} · ` : ''}vigencia ${textoMeses(12 / cuotas)} · cuota: ${monto(primera)}`,
     },
   ];
 }
@@ -1177,7 +1207,7 @@ export function avisoReciboCaja(polizas: PolizaCorreo[]): string | null {
   // Con cuotas el pago cubrió la primera de cada póliza, no la prima: el texto no dice otra cosa.
   const fraccionado = enCuotas(polizas);
   return (
-    `Su pago en línea cubre la ${fraccionado ? '1.ª cuota' : 'prima'} de ${polizas.length > 1 ? 'todas sus pólizas' : 'su póliza'}` +
+    `Su pago en línea cubre la ${fraccionado ? 'cuota' : 'prima'} de ${polizas.length > 1 ? 'todas sus pólizas' : 'su póliza'}` +
     (cobrados.length
       ? `: el recibo ${lista(cobrados)} ya quedó cobrado y el recibo ${lista(enCaja)}`
       : `: el recibo ${lista(enCaja)}`) +

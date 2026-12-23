@@ -38,6 +38,7 @@ import {
   tomadorEsJuridico,
   armarCobro,
   armarCorreoAprobada,
+  bodyDeEmision,
   cobroDeOpcion,
   decidirRevision,
   desajusteDeCuota,
@@ -540,7 +541,7 @@ export async function crearCheckout(codigoRaw: unknown, body: unknown) {
   // Tomador J/G: sin representante legal no se manda a pagar (el servidor no depende solo del front).
   const representante = representanteParaEmitir(fila, b.representante);
   const moneda = monedaDeCobro(fila.moneda);
-  // Anual: se cobra la prima de la opción. Con cuotas (S, T, M): la 1.ª cuota; la póliza sale con esa frecuencia.
+  // Anual: se cobra la prima de la opción. Con frecuencia de pago (S, T, M): la cuota del periodo; la póliza sale por ese periodo.
   const cobro = cobroDeOpcion(emisiones, alt);
   const enCuotas = cobro.cuotas > 1;
   await exigirFrecuenciaEmitible(cobro);
@@ -1152,7 +1153,7 @@ async function emitirPolizas(
   const emisiones = emisionesDeOpcion(fila.datos, alt);
   const varias = emisiones.length > 1;
   const primas = emisiones.map((e) => redondear(Number(e.prima_total)));
-  // Con cuotas la póliza sale con esa frecuencia: se confirma otra vez que nest-api la emite, por si cambió desde el checkout.
+  // Con frecuencia de pago la póliza sale por el periodo cobrado: se confirma otra vez que nest-api lo emite, por si cambió desde el checkout.
   const fraccion = cobroDeOpcion(emisiones, alt);
   const enCuotas = fraccion.cuotas > 1;
   await exigirFrecuenciaEmitible(fraccion);
@@ -1173,12 +1174,13 @@ async function emitirPolizas(
       );
     } else {
       // Productor y usuario del intermediario que cotizó (SSO de Sys2000); web: los del body (La Mundial directo).
+      // Con frecuencia de pago se emite el periodo cobrado: un recibo por la cuota y vigencia de 12 / cuotas meses.
       const nueva = await emitirUna(codigo, {
-        ...e,
+        ...bodyDeEmision(e),
         ...actorDeEmision(fila.creador),
         ncotizacion: codigo,
       });
-      // Con cuotas: la póliza tiene que haber salido con la frecuencia cobrada y su primer recibo ser esa cuota.
+      // Con frecuencia de pago: la póliza tiene que haber salido con un solo recibo y ese recibo ser la cuota cobrada.
       const desajuste = enCuotas
         ? desajusteDeCuota(nueva, fraccion.ifrecuencia, fraccion.montos[i])
         : null;
