@@ -58,6 +58,8 @@ import {
   creadorDe,
   emisionDeOpcion,
   emisionesDeOpcion,
+  mesesDeEmision,
+  mesesDePoliza,
   emitidaPorDe,
   polizasDe,
   repartirPago,
@@ -382,6 +384,139 @@ describe('cotizaciones-rc · rutas', () => {
     expect(pago.intentos[0].tokenHash).toBe(
       sha256(patch.payload.notifyUrl.split('t=')[1]),
     );
+  });
+
+  it('la vigencia fijada en la cotización llega al enlace de pago y a la emisión', async () => {
+    // Contrato adjudicado trimestral: el cotizador deja `meses: 3` en el body de emisión de la opción.
+    const conVigencia = {
+      ...datos,
+      emisiones: { ...datos.emisiones, II: { ...emision(180), meses: 3 } },
+    };
+    expect(mesesDePoliza(conVigencia, 'II')).toBe(3);
+    expect(mesesDePoliza(conVigencia, 'I')).toBeUndefined();
+    vi.mocked(repo.porCodigo).mockResolvedValue(fila({ datos: conVigencia }));
+    vi.mocked(nest.tasaBcv).mockResolvedValue(100);
+    vi.mocked(startCheckoutLink).mockResolvedValue({
+      sid: '9',
+      checkoutUrl: 'https://pagos.test/?sid=9',
+      pagosModule: { order: 4, nombre: 'Pagos' },
+    });
+    vi.mocked(repo.guardarCheckout).mockResolvedValue(true);
+    const pagoII = await request(app)
+      .post(`/api/cotizaciones-rc/${CODIGO}/checkout`)
+      .set(KEY)
+      .send({ opcion: 'II' });
+    expect(pagoII.status).toBe(200);
+    const lineas = (n: number) =>
+      (vi.mocked(startCheckoutLink).mock.calls[n] as [number, number, any])[2]
+        .checkout.lines;
+    expect(lineas(0)).toEqual([
+      expect.objectContaining({
+        label: 'Prima · vigencia 3 meses · opción II',
+        amountVes: 18000,
+      }),
+    ]);
+    // Sin vigencia propia (un año) el enlace dice «Prima anual», como siempre.
+    const pagoI = await request(app)
+      .post(`/api/cotizaciones-rc/${CODIGO}/checkout`)
+      .set(KEY)
+      .send({ opcion: 'I' });
+    expect(pagoI.status).toBe(200);
+    expect(lineas(1)[0].label).toBe('Prima anual · opción I');
+
+    // Con el pago confirmado nest-api recibe los mismos meses: fhasta = fdesde + 3 meses.
+    vi.mocked(repo.porCodigo).mockResolvedValue(
+      fila({
+        datos: conVigencia,
+        estado: 'pendiente_pago',
+        pago: {
+          intentos: [intento],
+          pagado: {
+            referencia: '219551279300',
+            monto: 18000,
+            fecha: '2026-11-13',
+            opcion: 'II',
+            detalle: { cbanco_ref: '0134' },
+          },
+        },
+      }),
+    );
+    vi.mocked(repo.registrosDePago).mockResolvedValue([
+      { proveedor: 'bancamiga', estado: null, monto: 18000 },
+    ]);
+    vi.mocked(repo.marcarPagada).mockResolvedValue(true);
+    vi.mocked(repo.reclamarEmision).mockResolvedValue(true);
+    vi.mocked(nest.emitir).mockResolvedValue({
+      cnpoliza: '28-1-0001',
+      cnrecibo: '28-100',
+      urlpoliza: 'https://pdf',
+    });
+    vi.mocked(nest.cobrarRecibo).mockResolvedValue({
+      ingresoCaja: 'https://caja',
+      transaccion: 77,
+    });
+    const res = await request(app)
+      .post(`/api/cotizaciones-rc/pago-callback/${CODIGO}?t=${TOKEN}`)
+      .send(aviso());
+    expect(res.status).toBe(202);
+    await espera();
+    expect(vi.mocked(nest.emitir)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(nest.emitir).mock.calls[0][0]).toMatchObject({
+      modo: 'cotizador',
+      prima_total: 180,
+      meses: 3,
+      ncotizacion: CODIGO,
+    });
+  });
+
+  it('una vigencia que no es del cotizador no se manda a pagar ni se emite; sin vigencia la emisión no lleva meses', async () => {
+    vi.mocked(repo.porCodigo).mockResolvedValueOnce(
+      fila({
+        datos: {
+          ...datos,
+          emisiones: { ...datos.emisiones, I: { ...emision(100), meses: 60 } },
+        },
+      }),
+    );
+    const res = await request(app)
+      .post(`/api/cotizaciones-rc/${CODIGO}/checkout`)
+      .set(KEY)
+      .send({ opcion: 'I' });
+    expect(res.status).toBe(409);
+    expect(res.body.message ?? res.body.error).toMatch(/vigencia/i);
+    expect(startCheckoutLink).not.toHaveBeenCalled();
+    // Las cotizaciones de siempre (sin `meses`) y las anuales siguen igual: un año.
+    const alt = { opcion: 'I' as const, limite: 10000, prima: 100 };
+    expect(emisionesDeOpcion(datos, alt)[0]).not.toHaveProperty('meses');
+    expect(
+      mesesDeEmision({ ...emision(100), meses: 12 } as Record<string, unknown>),
+    ).toBeUndefined();
+    expect(
+      emisionesDeOpcion(
+        { ...datos, emisiones: { I: { ...emision(100), meses: 12 } } },
+        alt,
+      ),
+    ).toHaveLength(1);
+  });
+
+  it('con vigencia distinta de 12 meses el pago es en una sola cuota: una frecuencia en cuotas se rechaza, no se corrige', () => {
+    const alt = { opcion: 'I' as const, limite: 10000, prima: 100 };
+    const con = (extra: Record<string, unknown>) => ({
+      ...datos,
+      emisiones: { I: { ...emision(100), ...extra } },
+    });
+    expect(() =>
+      emisionesDeOpcion(con({ meses: 6, ifrecuencia: 'M' }), alt),
+    ).toThrow(/una sola cuota/);
+    // Un solo pago con 6 meses, y cuotas con 12 meses, siguen valiendo.
+    expect(
+      emisionesDeOpcion(con({ meses: 6, ifrecuencia: 'A' }), alt)[0],
+    ).toMatchObject({ meses: 6 });
+    expect(emisionesDeOpcion(con({ meses: 6 }), alt)).toHaveLength(1);
+    expect(
+      emisionesDeOpcion(con({ meses: 12, ifrecuencia: 'M' }), alt),
+    ).toHaveLength(1);
+    expect(emisionesDeOpcion(con({ ifrecuencia: 'M' }), alt)).toHaveLength(1);
   });
 
   it('no manda a pagar una cotización emitida ni una sin datos de emisión', async () => {

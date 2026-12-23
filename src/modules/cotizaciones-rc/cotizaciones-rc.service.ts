@@ -56,6 +56,9 @@ import {
   correoPolizaEnviado,
   correoValido,
   emisionesDeOpcion,
+  mesesDeEmision,
+  mesesDePoliza,
+  textoMeses,
   esObj,
   esReferenciaDuplicada,
   evaluarRegistros,
@@ -537,6 +540,11 @@ export async function crearCheckout(codigoRaw: unknown, body: unknown) {
     prima: primas[i],
     ...(enCuotas ? { cuota: cobro.montos[i] } : {}),
   }));
+  // Vigencia fijada en la cotización (menor a un año): se muestra en el pago; la póliza se emite con ella.
+  const vigencias = emisiones.map((e) => {
+    const meses = mesesDeEmision(e);
+    return meses ? `vigencia ${textoMeses(meses)}` : '';
+  });
 
   const token = randomBytes(24).toString('hex');
   const notifyUrl = `${cfg.notifyBase}/api/cotizaciones-rc/pago-callback/${fila.codigo}?t=${token}`;
@@ -559,7 +567,7 @@ export async function crearCheckout(codigoRaw: unknown, body: unknown) {
           ? polizas.map((p, i) => ({
               label: enCuotas
                 ? `${p.producto} · opción ${alt.opcion} · ${textoCuota(cobro, p.prima, moneda)}`
-                : `${p.producto} · opción ${alt.opcion}`,
+                : `${p.producto} · opción ${alt.opcion}${vigencias[i] ? ` · ${vigencias[i]}` : ''}`,
               amountVes: partesVes[i],
               ...(moneda === 'USD' ? { amountUsd: cobro.montos[i] } : {}),
             }))
@@ -567,7 +575,9 @@ export async function crearCheckout(codigoRaw: unknown, body: unknown) {
               {
                 label: enCuotas
                   ? `${textoCuota(cobro, alt.prima, moneda)} · opción ${alt.opcion}`
-                  : `Prima anual · opción ${alt.opcion}`,
+                  : vigencias[0]
+                    ? `Prima · ${vigencias[0]} · opción ${alt.opcion}`
+                    : `Prima anual · opción ${alt.opcion}`,
                 amountVes: totalVes,
                 ...(moneda === 'USD' ? { amountUsd: cobro.total } : {}),
               },
@@ -947,7 +957,11 @@ export async function enviarCorreoPoliza(codigo: string): Promise<void> {
             anexos.pdf,
             numerosPol,
             fila.tomadorNombre,
-            polizas,
+            // La vigencia del anexo es la de la emisión: los meses del body de cada póliza (sin ellos, un año).
+            polizas.map((p) => {
+              const meses = mesesDePoliza(fila.datos, opcion, p.cramo);
+              return meses ? { ...p, meses } : p;
+            }),
           ),
         );
         anexos = { nombre: nombreNuevo, pdf: pdfSellado };
