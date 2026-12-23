@@ -38,7 +38,11 @@ import {
   tomadorEsJuridico,
   armarCobro,
   armarCorreoAprobada,
+  cobroDeOpcion,
   decidirRevision,
+  desajusteDeCuota,
+  textoCuota,
+  type CobroDeOpcion,
   esMonedaBs,
   umbralesRevision,
   armarCorreoPoliza,
@@ -533,6 +537,10 @@ export async function crearCheckout(codigoRaw: unknown, body: unknown) {
   // Tomador J/G: sin representante legal no se manda a pagar (el servidor no depende solo del front).
   const representante = representanteParaEmitir(fila, b.representante);
   const moneda = monedaDeCobro(fila.moneda);
+  // Anual: se cobra la prima de la opción. Con cuotas (S, T, M): la 1.ª cuota; la póliza sale con esa frecuencia.
+  const cobro = cobroDeOpcion(emisiones, alt);
+  const enCuotas = cobro.cuotas > 1;
+  await exigirFrecuenciaEmitible(cobro);
   const hoy = new Date().toISOString().slice(0, 10);
   const tasa =
     moneda === 'BS'
@@ -543,13 +551,14 @@ export async function crearCheckout(codigoRaw: unknown, body: unknown) {
             502,
           );
         });
-  const totalVes = redondear(alt.prima * tasa);
+  const totalVes = redondear(cobro.total * tasa);
   const primas = emisiones.map((e) => redondear(Number(e.prima_total)));
-  const partesVes = repartirPago(totalVes, primas);
+  const partesVes = repartirPago(totalVes, cobro.montos);
   const polizas = emisiones.map((e, i) => ({
     cramo: Number(e.cramo),
     producto: NOMBRE_RAMO[Number(e.cramo)] ?? 'Responsabilidad Civil',
     prima: primas[i],
+    ...(enCuotas ? { cuota: cobro.montos[i] } : {}),
   }));
 
   const token = randomBytes(24).toString('hex');
@@ -564,19 +573,26 @@ export async function crearCheckout(codigoRaw: unknown, body: unknown) {
       title: `Responsabilidad Civil · opción ${alt.opcion}`,
       subtitle: `Cotización ${fila.codigo} · La Mundial de Seguros`,
       totalVes,
-      ...(moneda === 'USD' ? { totalUsd: alt.prima, exchangeRate: tasa } : {}),
+      ...(moneda === 'USD'
+        ? { totalUsd: cobro.total, exchangeRate: tasa }
+        : {}),
+      // Con cuotas, cada línea dice qué se está pagando: la 1.ª cuota, la frecuencia y la prima anual de la póliza.
       lines:
         polizas.length > 1
           ? polizas.map((p, i) => ({
-              label: `${p.producto} · opción ${alt.opcion}`,
+              label: enCuotas
+                ? `${p.producto} · opción ${alt.opcion} · ${textoCuota(cobro, p.prima, moneda)}`
+                : `${p.producto} · opción ${alt.opcion}`,
               amountVes: partesVes[i],
-              ...(moneda === 'USD' ? { amountUsd: p.prima } : {}),
+              ...(moneda === 'USD' ? { amountUsd: cobro.montos[i] } : {}),
             }))
           : [
               {
-                label: `Prima anual · opción ${alt.opcion}`,
+                label: enCuotas
+                  ? `${textoCuota(cobro, alt.prima, moneda)} · opción ${alt.opcion}`
+                  : `Prima anual · opción ${alt.opcion}`,
                 amountVes: totalVes,
-                ...(moneda === 'USD' ? { amountUsd: alt.prima } : {}),
+                ...(moneda === 'USD' ? { amountUsd: cobro.total } : {}),
               },
             ],
     },
@@ -601,6 +617,18 @@ export async function crearCheckout(codigoRaw: unknown, body: unknown) {
       idOperacion: fila.codigo,
       referenceId: fila.codigo,
       source: 'cotizador-rc',
+      // Qué es el total del checkout: la prima anual o la 1.ª cuota. Pagos lo cobra tal cual, sin dividir. Va en un
+      // objeto propio y no como `ifrecuencia` / `fraccionado` en la raíz: esas claves activan en Pagos el paso de
+      // domiciliación, y en este flujo nadie afilia esa domiciliación a la póliza (la emite Nexus después del pago).
+      detalleMonto: enCuotas
+        ? {
+            tipo: 'cuota',
+            ifrecuencia: cobro.ifrecuencia,
+            cuotas: cobro.cuotas,
+            cuota: 1,
+            primaAnual: alt.prima,
+          }
+        : { tipo: 'anual' },
       ...(successUrl ? { successUrl } : {}),
     },
   });
@@ -611,6 +639,13 @@ export async function crearCheckout(codigoRaw: unknown, body: unknown) {
     tokenHash: sha256(token),
     opcion: alt.opcion,
     prima: alt.prima,
+    ...(enCuotas
+      ? {
+          ifrecuencia: cobro.ifrecuencia,
+          cuotas: cobro.cuotas,
+          cuota: cobro.total,
+        }
+      : {}),
     moneda,
     tasa,
     totalVes,
@@ -627,12 +662,20 @@ export async function crearCheckout(codigoRaw: unknown, body: unknown) {
     await repo.guardarRepresentante(fila.codigo, representante);
   const anexos = await guardarAnexosDeOpcion(fila.codigo, alt.opcion, b.anexos);
   logger.info(
-    `[cotizaciones-rc] checkout ${fila.codigo} opcion=${alt.opcion} polizas=${polizas.map((p) => `${p.cramo}:${p.prima}`).join('+')} totalVes=${totalVes} sid=${link.sid} anexos=${anexos ? anexos.pdf.length : 0} bytes`,
+    `[cotizaciones-rc] checkout ${fila.codigo} opcion=${alt.opcion} polizas=${polizas.map((p) => `${p.cramo}:${p.prima}`).join('+')}${enCuotas ? ` frecuencia=${cobro.ifrecuencia} cuota=${cobro.total} de ${cobro.cuotas}` : ''} totalVes=${totalVes} sid=${link.sid} anexos=${anexos ? anexos.pdf.length : 0} bytes`,
   );
   return {
     codigo: fila.codigo,
     opcion: alt.opcion,
     prima: alt.prima,
+    // Solo con cuotas: el cotizador comprueba con esto que se abrió el pago de la 1.ª cuota y no el de la prima anual.
+    ...(enCuotas
+      ? {
+          ifrecuencia: cobro.ifrecuencia,
+          cuotas: cobro.cuotas,
+          cuota: cobro.total,
+        }
+      : {}),
     moneda,
     tasa,
     totalVes,
@@ -764,6 +807,14 @@ export async function confirmarPago(
       opcion: intento.opcion,
       totalVes: intento.totalVes,
       tasa: intento.tasa,
+      // Pago de una cuota: queda dicho en el registro qué se pagó (la 1.ª cuota) y con qué frecuencia.
+      ...(Number(intento.cuotas) > 1
+        ? {
+            ifrecuencia: intento.ifrecuencia,
+            cuotas: intento.cuotas,
+            cuota: intento.cuota,
+          }
+        : {}),
       verificacion: check.reason,
       confirmadoEn: new Date().toISOString(),
     });
@@ -823,12 +874,15 @@ const MAX_UNIDADES = 5;
  */
 async function cobrar(
   codigo: string,
-  poliza: nest.PolizaEmitida,
+  poliza: PolizaCotizacion,
   pago: PagoConfirmado,
   x: { mpago?: number; adicional?: boolean } = {},
 ): Promise<Obj> {
   if (!poliza.cnrecibo)
     return { ok: false, error: 'La emisión no devolvió número de recibo.' };
+  // Pago en cuotas cuyo primer recibo no es la cuota cobrada (desajusteDeCuota): el pago no se aplica solo, ni en
+  // el reintento; lo revisa una persona.
+  if (esObj(poliza.cobro) && poliza.cobro.revisar === true) return poliza.cobro;
   // Una misma referencia de pago móvil no se cobra dos veces de forma automática: la cobranza lo rechaza como
   // «pago ya validado» y ese control no se esquiva. El segundo recibo queda pendiente para caja.
   if (x.adicional) {
@@ -1040,10 +1094,33 @@ type CobroDePoliza = (
   x: {
     i: number;
     varias: boolean;
-    primas: number[];
+    /** Lo que cubre el pago en cada póliza: su prima (anual) o su 1.ª cuota. */
+    montos: number[];
     polizas: PolizaCotizacion[];
   },
 ) => Promise<Obj>;
+
+/**
+ * Antes de cobrar una cuota o de emitir en cuotas: nest-api tiene que emitir con esa frecuencia. Una versión anterior
+ * descarta `ifrecuencia` y emitiría anual, con un solo recibo por toda la prima. Anual: no consulta nada.
+ */
+async function exigirFrecuenciaEmitible(cobro: CobroDeOpcion): Promise<void> {
+  if (cobro.cuotas <= 1) return;
+  let emitibles: string[] = [];
+  try {
+    emitibles = await nest.frecuenciasEmision();
+  } catch (e) {
+    logger.warn(
+      `[cotizaciones-rc] nest-api no informó las frecuencias de pago que emite: ${e instanceof Error ? e.message : String(e)}`,
+    );
+  }
+  if (!emitibles.includes(cobro.ifrecuencia)) {
+    throw new AppError(
+      'El pago en cuotas no está disponible en este momento. Contacta a tu asesor de seguros.',
+      409,
+    );
+  }
+}
 
 /**
  * Emite en nest-api las pólizas de la opción (una por body de emisión) y deja la cotización emitida. Es la emisión
@@ -1061,6 +1138,10 @@ async function emitirPolizas(
   const emisiones = emisionesDeOpcion(fila.datos, alt);
   const varias = emisiones.length > 1;
   const primas = emisiones.map((e) => redondear(Number(e.prima_total)));
+  // Con cuotas la póliza sale con esa frecuencia: se confirma otra vez que nest-api la emite, por si cambió desde el checkout.
+  const fraccion = cobroDeOpcion(emisiones, alt);
+  const enCuotas = fraccion.cuotas > 1;
+  await exigirFrecuenciaEmitible(fraccion);
   // Pólizas que salieron en un intento anterior: no se vuelven a emitir.
   const previas = polizaParcial(fila.poliza) ? polizasDe(fila.poliza) : [];
   const polizas: PolizaCotizacion[] = [];
@@ -1083,18 +1164,51 @@ async function emitirPolizas(
         ...actorDeEmision(fila.creador),
         ncotizacion: codigo,
       });
+      // Con cuotas: la póliza tiene que haber salido con la frecuencia cobrada y su primer recibo ser esa cuota.
+      const desajuste = enCuotas
+        ? desajusteDeCuota(nueva, fraccion.ifrecuencia, fraccion.montos[i])
+        : null;
+      if (desajuste) {
+        logger.error(
+          `[cotizaciones-rc] ${codigo}: póliza ${nueva.cnpoliza} recibo ${nueva.cnrecibo}: ${desajuste}`,
+        );
+      }
       p = {
         ...(varias
           ? { cramo, cotizador: String(e.cotizador ?? ''), prima: primas[i] }
           : {}),
-        ...nueva,
+        ...(enCuotas
+          ? {
+              ifrecuencia: fraccion.ifrecuencia,
+              cuotas: fraccion.cuotas,
+              cuota: fraccion.montos[i],
+            }
+          : {}),
+        cnpoliza: nueva.cnpoliza,
+        cnrecibo: nueva.cnrecibo,
+        urlpoliza: nueva.urlpoliza,
         emitidaEn: new Date().toISOString(),
+        ...(desajuste
+          ? {
+              cobro: {
+                ok: false,
+                pendiente: true,
+                revisar: true,
+                error: desajuste,
+              },
+            }
+          : {}),
       };
     }
     polizas.push(p);
     await guardarAvance();
     if (!reciboCobrado(p)) {
-      p.cobro = await cobro(p, { i, varias, primas, polizas });
+      p.cobro = await cobro(p, {
+        i,
+        varias,
+        montos: fraccion.montos,
+        polizas,
+      });
       await guardarAvance();
     }
   }
@@ -1124,14 +1238,14 @@ export async function emitirPagada(codigo: string): Promise<void> {
       fila,
       pagado.opcion,
       repo.guardarPolizaParcial,
-      (p, { i, varias, primas, polizas }) =>
+      (p, { i, varias, montos, polizas }) =>
         cobrar(
           codigo,
           p,
           pago,
           varias
             ? {
-                mpago: repartirPago(pago.monto, primas)[i],
+                mpago: repartirPago(pago.monto, montos)[i],
                 adicional: polizas.some((o) => o !== p && reciboCobrado(o)),
               }
             : {},
@@ -1306,7 +1420,8 @@ export async function reintentar(codigoRaw: unknown): Promise<FilaCotizacion> {
       const varias = polizas.length > 1;
       const partes = repartirPago(
         pagado.pago.monto,
-        polizas.map((p) => p.prima ?? 1),
+        // Con cuotas el pago cubre la 1.ª cuota de cada póliza; anual, su prima.
+        polizas.map((p) => p.cuota ?? p.prima ?? 1),
       );
       // Solo los recibos que quedaron sin cobrar; cada uno por su parte del pago.
       for (const [i, p] of polizas.entries()) {

@@ -311,12 +311,169 @@ export function emisionesDeOpcion(datos: unknown, alt: Alternativa): Obj[] {
       409,
     );
   }
+  // Frecuencia de pago: una de las que fracciona Sis2000 y la misma en todas las pólizas (es un solo pago).
+  const frecuencias = es.map(frecuenciaDeEmision);
+  if (
+    frecuencias.some((f) => !Object.hasOwn(CUOTAS_FRECUENCIA, f)) ||
+    new Set(frecuencias).size > 1
+  ) {
+    throw new AppError(
+      'La frecuencia de pago de la cotización no es válida (anual, semestral, trimestral o mensual, la misma en todas sus pólizas).',
+      409,
+    );
+  }
+  // Con cuotas se cobra la 1.ª de cada póliza, que sale de la prima de cada cobertura: tienen que sumar la de la póliza.
+  if (frecuencias[0] !== 'A' && !es.every(primasPorCoberturaCuadran)) {
+    throw new AppError(
+      'Los datos de emisión de la cotización no traen la prima de cada cobertura: no se puede calcular la cuota.',
+      409,
+    );
+  }
   return es;
+}
+
+/** ¿Las primas por cobertura del body suman su prima_total? Con el margen de nest-api (toleranciaPrima). */
+function primasPorCoberturaCuadran(e: Obj): boolean {
+  const coberturas: unknown[] = Array.isArray(e.coberturas) ? e.coberturas : [];
+  const suma = coberturas.reduce<number>(
+    (t, c) =>
+      t + (esObj(c) && Number(c.prima) > 0 ? redondear(Number(c.prima)) : 0),
+    0,
+  );
+  return (
+    Math.abs(redondear(suma) - redondear(Number(e.prima_total))) <=
+    Math.max(0.01, coberturas.length * 0.005) + 1e-9
+  );
 }
 
 /** Opción de una sola póliza (RCG): su body de emisión. */
 export const emisionDeOpcion = (datos: unknown, alt: Alternativa): Obj =>
   emisionesDeOpcion(datos, alt)[0];
+
+/**
+ * Frecuencias de pago del cotizador y recibos que genera cada una en Sis2000 (nest-api riesgos-generales/emision,
+ * `ifrecuencia`). La póliza siempre es anual: cambia cuántos recibos tiene y cuánto se cobra ahora (la 1.ª cuota).
+ * Bimensual no existe en Sis2000.
+ */
+export const CUOTAS_FRECUENCIA: Record<string, number> = {
+  A: 1,
+  S: 2,
+  T: 4,
+  M: 12,
+};
+export const NOMBRE_FRECUENCIA: Record<string, string> = {
+  A: 'anual',
+  S: 'semestral',
+  T: 'trimestral',
+  M: 'mensual',
+};
+
+/** Frecuencia del body de emisión; sin el campo (cotizaciones anteriores) es anual. */
+export const frecuenciaDeEmision = (e: Obj): string =>
+  e.ifrecuencia == null ? 'A' : String(e.ifrecuencia);
+
+/**
+ * 1.ª cuota de una póliza con la regla de sp_emision_condominio_nexus: cada cobertura paga ROUND(prima / cuotas, 2)
+ * y la última cuota absorbe el ajuste. Es el monto del primer recibo que genera Sis2000, no prima / cuotas sobre el
+ * total. En céntimos enteros, redondeando como SQL Server (mitad hacia arriba).
+ */
+export function primeraCuota(emision: Obj, cuotas: number): number {
+  const n = Math.max(1, Math.trunc(cuotas));
+  const coberturas: unknown[] = Array.isArray(emision.coberturas)
+    ? emision.coberturas
+    : [];
+  const centimos = coberturas.reduce<number>((t, c) => {
+    const prima = esObj(c) ? Number(c.prima) : 0;
+    // La prima de la cobertura a dos decimales, como la guarda nest-api antes de llamar al SP.
+    const cts =
+      Number.isFinite(prima) && prima > 0
+        ? Math.round(redondear(prima) * 100)
+        : 0;
+    return t + Math.floor((2 * cts + n) / (2 * n));
+  }, 0);
+  return centimos / 100;
+}
+
+/** Lo que se cobra ahora por una opción, en la moneda de la cotización. */
+export interface CobroDeOpcion {
+  ifrecuencia: string;
+  cuotas: number;
+  /** Por póliza: la prima (anual) o la 1.ª cuota. Con estos montos se reparte el pago entre los recibos. */
+  montos: number[];
+  /** Total del checkout: la prima de la opción (anual) o la suma de las primeras cuotas. */
+  total: number;
+}
+
+/**
+ * Anual: se cobra la prima de la opción, como siempre. Con cuotas (S, T, M): la 1.ª cuota de cada póliza; el resto
+ * queda en los recibos siguientes de Sis2000.
+ */
+export function cobroDeOpcion(
+  emisiones: Obj[],
+  alt: Alternativa,
+): CobroDeOpcion {
+  const ifrecuencia = emisiones.length
+    ? frecuenciaDeEmision(emisiones[0])
+    : 'A';
+  const cuotas = CUOTAS_FRECUENCIA[ifrecuencia] ?? 1;
+  if (cuotas <= 1) {
+    return {
+      ifrecuencia: 'A',
+      cuotas: 1,
+      montos: emisiones.map((e) => redondear(Number(e.prima_total))),
+      total: alt.prima,
+    };
+  }
+  const montos = emisiones.map((e) => primeraCuota(e, cuotas));
+  return {
+    ifrecuencia,
+    cuotas,
+    montos,
+    total: redondear(montos.reduce((t, m) => t + m, 0)),
+  };
+}
+
+/**
+ * Emisión con cuotas: lo que respondió nest-api tiene que ser lo que se cobró. Devuelve el motivo si no lo es (el pago
+ * no se aplica entonces al recibo de forma automática: la cobranza no compara el monto con el recibo); null si coincide.
+ *  - Sin `ifrecuencia` en la respuesta, u otra: un nest-api anterior emite anual, con un solo recibo por toda la prima.
+ *  - El primer recibo tiene que ser la 1.ª cuota. Margen del 1 % por redondeo: un recibo anual es al menos el doble.
+ */
+export function desajusteDeCuota(
+  emitida: { ifrecuencia?: string; primaRecibo?: number },
+  ifrecuencia: string,
+  cuota: number,
+): string | null {
+  const nombre = NOMBRE_FRECUENCIA[ifrecuencia] ?? ifrecuencia;
+  if (emitida.ifrecuencia !== ifrecuencia) {
+    return `La póliza no salió con la frecuencia de pago cobrada (${nombre}): el pago no se aplicó al recibo; hay que revisarla.`;
+  }
+  const recibo = Number(emitida.primaRecibo);
+  const centimos = (n: number): number => Math.round(n * 100);
+  // 1 % de la cuota, al menos un céntimo (en céntimos enteros: sin errores de coma flotante).
+  const margen = Math.max(1, Math.floor(centimos(cuota) / 100));
+  if (!(recibo > 0) || Math.abs(centimos(recibo) - centimos(cuota)) > margen) {
+    return `El primer recibo (${recibo > 0 ? recibo : 'sin monto'}) no es la 1.ª cuota cobrada (${cuota}, pago ${nombre}): el pago no se aplicó; hay que revisarlo.`;
+  }
+  return null;
+}
+
+/** «USD 1.234,56» / «Bs. 1.234,56» para los textos del pago. */
+export const montoTexto = (monto: number, moneda: 'USD' | 'BS'): string =>
+  `${moneda === 'BS' ? 'Bs.' : 'USD'} ${monto.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+
+/**
+ * Texto de la línea del pago cuando se cobra una cuota: deja a la vista la frecuencia, que es la 1.ª cuota y la
+ * prima anual de la póliza. Vacío si el pago es anual (la línea queda como siempre).
+ */
+export function textoCuota(
+  cobro: Pick<CobroDeOpcion, 'ifrecuencia' | 'cuotas'>,
+  primaAnual: number,
+  moneda: 'USD' | 'BS',
+): string {
+  if (cobro.cuotas <= 1) return '';
+  return `1.ª cuota de ${cobro.cuotas} · pago ${NOMBRE_FRECUENCIA[cobro.ifrecuencia] ?? ''} · prima anual ${montoTexto(primaAnual, moneda)}`;
+}
 
 /** Nombre del producto de cada ramo del cotizador (líneas del pago y correo de la póliza). */
 export const NOMBRE_RAMO: Record<number, string> = {
@@ -351,6 +508,10 @@ export interface PolizaCotizacion {
   cotizador?: string;
   /** Prima de esta póliza en la moneda de la cotización (para repartir el pago entre los recibos). */
   prima?: number;
+  /** Solo con pago en cuotas: frecuencia, n.º de recibos y 1.ª cuota de esta póliza (lo que cubre el pago). */
+  ifrecuencia?: string;
+  cuotas?: number;
+  cuota?: number;
   cnpoliza: string;
   cnrecibo: string;
   urlpoliza: string;
@@ -373,6 +534,13 @@ export function polizasDe(poliza: unknown): PolizaCotizacion[] {
       ...(Number(p.cramo) > 0 ? { cramo: Number(p.cramo) } : {}),
       ...(p.cotizador ? { cotizador: texto(p.cotizador, 8) } : {}),
       ...(Number(p.prima) > 0 ? { prima: Number(p.prima) } : {}),
+      ...(Number(p.cuotas) > 1 && Number(p.cuota) > 0
+        ? {
+            ifrecuencia: texto(p.ifrecuencia, 1),
+            cuotas: Number(p.cuotas),
+            cuota: Number(p.cuota),
+          }
+        : {}),
       cnpoliza: texto(p.cnpoliza, 40),
       cnrecibo: texto(p.cnrecibo, 40),
       urlpoliza: texto(p.urlpoliza, 500),
@@ -492,7 +660,12 @@ export function firmaValida(
 export interface IntentoPago {
   tokenHash: string;
   opcion: Opcion;
+  /** Prima anual de la opción. */
   prima: number;
+  /** Solo si el pago es en cuotas (S, T, M): frecuencia, n.º de cuotas y lo que se cobra ahora (la 1.ª cuota). */
+  ifrecuencia?: string;
+  cuotas?: number;
+  cuota?: number;
   moneda: string;
   tasa: number;
   totalVes: number;
@@ -864,6 +1037,55 @@ export interface PolizaCorreo {
   cnrecibo?: string;
   urlpoliza?: string;
   cobro?: Obj;
+  /** Solo con pago en cuotas: frecuencia, n.º de cuotas y 1.ª cuota de esta póliza. */
+  ifrecuencia?: string;
+  cuotas?: number;
+  cuota?: number;
+}
+
+/** ¿Las pólizas se pagan en cuotas? (el pago en línea cubrió solo la primera). */
+const enCuotas = (polizas: PolizaCorreo[]): boolean =>
+  polizas.some((p) => Number(p.cuotas) > 1 && Number(p.cuota) > 0);
+
+/**
+ * Campos de prima del correo de la póliza. Anual: «Prima total». Con cuotas la prima es la anual y se dice cómo se
+ * paga: la frecuencia, cuántas cuotas son y el monto de la primera (sin afirmar que está pagada: la emisión del canal
+ * sale sin pago).
+ */
+function camposPrima(
+  moneda: unknown,
+  prima: number | null,
+  polizas: PolizaCorreo[],
+): { label: string; value: string }[] {
+  const monto = (n: number): string =>
+    `${texto(moneda, 8)} ${importe(n)}`.trim();
+  const fraccionado = enCuotas(polizas);
+  const campos =
+    prima && prima > 0
+      ? [
+          {
+            label: fraccionado ? 'Prima anual' : 'Prima total',
+            value: monto(prima),
+          },
+        ]
+      : [];
+  if (!fraccionado) return campos;
+  const conCuota = polizas.find((p) => Number(p.cuotas) > 1);
+  const cuotas = Number(conCuota?.cuotas);
+  const nombre = NOMBRE_FRECUENCIA[String(conCuota?.ifrecuencia)] ?? '';
+  const primera = redondear(
+    polizas.reduce(
+      (t, p) => t + (Number(p.cuota) > 0 ? Number(p.cuota) : 0),
+      0,
+    ),
+  );
+  return [
+    ...campos,
+    {
+      label: 'Forma de pago',
+      value: `${nombre ? `${nombre.charAt(0).toUpperCase()}${nombre.slice(1)} · ` : ''}${cuotas} cuotas · 1.ª cuota: ${monto(primera)}`,
+    },
+  ];
 }
 
 /**
@@ -883,12 +1105,14 @@ export function avisoReciboCaja(polizas: PolizaCorreo[]): string | null {
   );
   const lista = (ps: PolizaCorreo[]) =>
     ps.map((p) => `N.º ${p.cnrecibo || p.cnpoliza}`).join(' y ');
+  // Con cuotas el pago cubrió la primera de cada póliza, no la prima: el texto no dice otra cosa.
+  const fraccionado = enCuotas(polizas);
   return (
-    `Su pago en línea cubre la prima de ${polizas.length > 1 ? 'todas sus pólizas' : 'su póliza'}` +
+    `Su pago en línea cubre la ${fraccionado ? '1.ª cuota' : 'prima'} de ${polizas.length > 1 ? 'todas sus pólizas' : 'su póliza'}` +
     (cobrados.length
       ? `: el recibo ${lista(cobrados)} ya quedó cobrado y el recibo ${lista(enCaja)}`
       : `: el recibo ${lista(enCaja)}`) +
-    ' se aplicará en caja con ese mismo pago. No tiene que pagar de nuevo; su asesor de seguros le confirmará cuando quede cobrado.'
+    ` se aplicará en caja con ese mismo pago. No tiene que pagar${fraccionado ? ' esa cuota' : ''} de nuevo; su asesor de seguros le confirmará cuando quede cobrado.`
   );
 }
 
@@ -925,14 +1149,7 @@ export function armarCorreoPoliza(
   const fields = [
     { label: 'Póliza', value: poliza.cnpoliza },
     { label: 'Producto', value: producto },
-    ...(prima && prima > 0
-      ? [
-          {
-            label: 'Prima total',
-            value: `${texto(f.moneda, 8)} ${importe(prima)}`.trim(),
-          },
-        ]
-      : []),
+    ...camposPrima(f.moneda, prima, polizas),
     ...(poliza.cnrecibo ? [{ label: 'Recibo', value: poliza.cnrecibo }] : []),
   ].map((x) => ({ label: x.label, value: texto(x.value, 250) }));
   return {
@@ -1019,14 +1236,7 @@ function armarCorreoVariasPolizas(
       value: p.cnpoliza,
     })),
     { label: 'Producto', value: producto },
-    ...(prima && prima > 0
-      ? [
-          {
-            label: 'Prima total',
-            value: `${texto(f.moneda, 8)} ${importe(prima)}`.trim(),
-          },
-        ]
-      : []),
+    ...camposPrima(f.moneda, prima, polizas),
     ...polizas
       .filter((p) => p.cnrecibo)
       .map((p) => ({
@@ -1151,6 +1361,14 @@ export function aRespuesta(f: FilaCotizacion, conDatos = true) {
                   totalVes: ultimo.totalVes,
                   tasa: ultimo.tasa,
                   checkoutUrl: ultimo.checkoutUrl,
+                  // Solo si ese enlace cobra una cuota: frecuencia, n.º de cuotas y monto de la 1.ª (moneda de la cotización).
+                  ...(Number(ultimo.cuotas) > 1
+                    ? {
+                        ifrecuencia: ultimo.ifrecuencia,
+                        cuotas: ultimo.cuotas,
+                        cuota: ultimo.cuota,
+                      }
+                    : {}),
                 }
               : {}),
             ...(pagado
