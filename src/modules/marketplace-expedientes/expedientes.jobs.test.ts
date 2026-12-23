@@ -286,6 +286,24 @@ describe('job_run y scheduler', () => {
     expect(db.mktExpedienteJobRun._rows()).toHaveLength(2);
   });
 
+  it('la segunda ejecución del día no intenta insertar (evita el prisma:error del log)', async () => {
+    await ejecutarJob('diaria', { origen: 'auto', ahora: BASE });
+    const crear = vi.spyOn(db.mktExpedienteJobRun, 'create');
+    const b = await ejecutarJob('diaria', { origen: 'auto', ahora: BASE });
+    expect(b).toMatchObject({ omitido: true, motivo: 'ya_ejecutado_hoy' });
+    expect(crear).not.toHaveBeenCalled();
+    crear.mockRestore();
+  });
+
+  it('si otra instancia gana la carrera (P2002 al insertar), la tarea se omite sin fallar', async () => {
+    const crear = vi
+      .spyOn(db.mktExpedienteJobRun, 'create')
+      .mockRejectedValueOnce(Object.assign(new Error('Unique constraint failed'), { code: 'P2002' }));
+    const r = await ejecutarJob('diaria', { origen: 'auto', ahora: BASE });
+    expect(r).toMatchObject({ omitido: true, motivo: 'ya_ejecutado_hoy' });
+    crear.mockRestore();
+  });
+
   it('manual con forzar corre aparte, pero la cadencia no repite correos', async () => {
     process.env.EXPEDIENTES_MAIL_WHITELIST = 'luis@test.com';
     await crear('P-1');
