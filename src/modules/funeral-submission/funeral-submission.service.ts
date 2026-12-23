@@ -508,10 +508,6 @@ export class FuneralSubmissionService {
       }
     }
 
-    const intermediaryNotice = await this.notifyIntermediary(
-      'no_aprobada',
-      existing,
-    );
     const row = await prisma.funeralSubmission.update({
       where: { id },
       data: {
@@ -529,7 +525,6 @@ export class FuneralSubmissionService {
             clientEmailTo: to || undefined,
             clientEmailSent: clientMail?.sent ?? false,
             clientEmailError: clientMail?.error,
-            intermediaryNotice,
           },
         } as Prisma.InputJsonValue,
       },
