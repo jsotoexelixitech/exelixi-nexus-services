@@ -133,11 +133,12 @@ const CUOTAS_RC: Record<Frec, [number, number]> = {
   M: [16.67, 8.33],
 };
 
+/** Tomador natural: en la rama de QA un tomador J o G exige además el representante legal para pagar o emitir. */
 const datosDe = (I: unknown, prima = PRIMA) => ({
   tomador: {
-    nombre: 'ACME C.A.',
-    tipoDoc: 'J',
-    documento: '123456789',
+    nombre: 'Ana Pérez',
+    tipoDoc: 'V',
+    documento: '12345678',
     correo: 'a@acme.com',
   },
   moneda: 'USD',
@@ -150,8 +151,8 @@ const fila = (x: Partial<FilaCotizacion> = {}): FilaCotizacion => ({
   producto: 'rcg',
   estado: 'cotizada',
   origen: 'cliente',
-  tomadorNombre: 'ACME C.A.',
-  tomadorDocumento: '123456789',
+  tomadorNombre: 'Ana Pérez',
+  tomadorDocumento: '12345678',
   tomadorCorreo: 'a@acme.com',
   moneda: 'USD',
   opcion: null,
