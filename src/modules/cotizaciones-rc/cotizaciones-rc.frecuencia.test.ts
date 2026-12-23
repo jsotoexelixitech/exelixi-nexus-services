@@ -46,6 +46,7 @@ import app from '../../app';
 import * as repo from './cotizaciones-rc.repo';
 import * as nest from './cotizaciones-rc.nest';
 import { startCheckoutLink } from '../flow/flow.service';
+import { vigenciaDeEmision } from './cotizaciones-rc.sello';
 import {
   aRespuesta,
   alternativaDe,
@@ -54,6 +55,8 @@ import {
   avisoReciboCaja,
   cobroDeOpcion,
   desajusteDeCuota,
+  bodyDeEmision,
+  mesesDePoliza,
   emisionesDeOpcion,
   firmarCuerpo,
   montoTexto,
@@ -65,8 +68,9 @@ import {
   type FilaCotizacion,
 } from './cotizaciones-rc.domain';
 
-// Frecuencia de pago del cotizador RC (RCG ramo 28, RCP ramo 27, RCE ramo 37). La póliza siempre es anual; con
-// Semestral, Trimestral o Mensual sale con esa `ifrecuencia` y 2, 4 o 12 recibos, y el pago en línea cobra la 1.ª cuota.
+// Frecuencia de pago del cotizador RC (RCG ramo 28, RCP ramo 27, RCE ramo 37). Cada pago compra un periodo de póliza:
+// con Semestral, Trimestral o Mensual la póliza sale con vigencia de 6, 3 o 1 mes y un solo recibo por la cuota cobrada
+// (a nest-api va `ifrecuencia` A + `meses` y la prima de cada cobertura igual a su cuota). Anual: como siempre.
 
 const KEY = { 'x-api-key': process.env.API_KEY as string };
 const SECRETO = process.env.COTIZACIONES_RC_SECRET as string;
@@ -96,6 +100,13 @@ const COBERTURAS = [
   { ccober: '2', suma: 5000, prima: 99.5 },
 ];
 const CUOTA: Record<Frec, number> = { A: 400, S: 200, T: 100.01, M: 33.33 };
+/** Meses de póliza que compra cada pago y la cuota de cada cobertura (lo que recibe nest-api al emitir). */
+const MESES: Record<string, number> = { S: 6, T: 3, M: 1 };
+const CUOTA_COBERTURAS: Record<string, [number, number]> = {
+  S: [150.25, 49.75],
+  T: [75.13, 24.88],
+  M: [25.04, 8.29],
+};
 
 const PRODUCTOS = [
   { cotizador: 'rcg', cramo: 28, codigo: 'RCG-2026-000123-7KQ4' },
@@ -119,7 +130,10 @@ const emision = (
   prima_total: prima,
   coberturas,
   // Anual: el cotizador no manda el campo, igual que las cotizaciones guardadas antes de la frecuencia.
-  ...(f === 'A' ? {} : { ifrecuencia: f }),
+  // Con frecuencia de pago el cotizador manda también la vigencia del periodo (`meses`).
+  ...(f === 'A'
+    ? {}
+    : { ifrecuencia: f, ...(MESES[f] ? { meses: MESES[f] } : {}) }),
 });
 /** RCP 200 + RCE 100 con un solo pago. 1.ª cuota: S 100 + 50 · T 50 + 25 · M 16,67 + 8,33. */
 const emisionesRc = (f: Frec, fRce: Frec = f) => [
@@ -315,41 +329,129 @@ describe('cotizaciones-rc · frecuencia de pago · dominio', () => {
     expect(de(emision('rcg', 28, 'A', PRIMA, sinPrimas))).toHaveLength(1);
   });
 
-  it('la emisión tiene que devolver lo cobrado: la frecuencia y el primer recibo por la 1.ª cuota', () => {
+  it('la emisión tiene que devolver lo cobrado: un solo recibo (A) por la cuota', () => {
     expect(
-      desajusteDeCuota({ ifrecuencia: 'M', primaRecibo: 33.33 }, 'M', 33.33),
+      desajusteDeCuota({ ifrecuencia: 'A', primaRecibo: 33.33 }, 'M', 33.33),
     ).toBeNull();
     // Un céntimo de redondeo no frena el cobro.
     expect(
-      desajusteDeCuota({ ifrecuencia: 'M', primaRecibo: 33.34 }, 'M', 33.33),
+      desajusteDeCuota({ ifrecuencia: 'A', primaRecibo: 33.34 }, 'M', 33.33),
     ).toBeNull();
     expect(
-      desajusteDeCuota({ ifrecuencia: 'M', primaRecibo: 0.51 }, 'M', 0.5),
+      desajusteDeCuota({ ifrecuencia: 'A', primaRecibo: 0.51 }, 'M', 0.5),
     ).toBeNull();
-    // nest-api anterior: no devuelve la frecuencia (emitió anual con un solo recibo por toda la prima).
+    // Sin la frecuencia en la respuesta, o fraccionada: no es la póliza de un recibo por el periodo.
     expect(desajusteDeCuota({}, 'M', 33.33)).toMatch(
-      /no salió con la frecuencia de pago cobrada \(mensual\)/,
+      /no salió con un solo recibo por el periodo cobrado \(pago mensual\)/,
     );
     expect(
+      desajusteDeCuota({ ifrecuencia: 'M', primaRecibo: 33.33 }, 'M', 33.33),
+    ).toMatch(/un solo recibo/);
+    // El recibo por toda la prima anual no es la cuota.
+    expect(
       desajusteDeCuota({ ifrecuencia: 'A', primaRecibo: 400 }, 'M', 33.33),
-    ).toMatch(/frecuencia de pago cobrada/);
+    ).toMatch(/no es la cuota cobrada/);
     expect(
-      desajusteDeCuota({ ifrecuencia: 'M', primaRecibo: 400 }, 'M', 33.33),
-    ).toMatch(/no es la 1\.ª cuota cobrada/);
-    expect(
-      desajusteDeCuota({ ifrecuencia: 'S', primaRecibo: 400 }, 'S', 200),
-    ).toMatch(/no es la 1\.ª cuota cobrada/);
-    expect(desajusteDeCuota({ ifrecuencia: 'M' }, 'M', 33.33)).toMatch(
+      desajusteDeCuota({ ifrecuencia: 'A', primaRecibo: 400 }, 'S', 200),
+    ).toMatch(/no es la cuota cobrada/);
+    expect(desajusteDeCuota({ ifrecuencia: 'A' }, 'M', 33.33)).toMatch(
       /sin monto/,
     );
   });
 
-  it('el texto del pago dice que es la 1.ª cuota, la frecuencia y la prima anual', () => {
+  // CRITERIO DE ACEPTACIÓN (emisión del 23/12/2026): la vigencia de la póliza sale de la frecuencia de pago.
+  describe('vigencia según la frecuencia · emisión del 23/12/2026', () => {
+    const EMITIDA = new Date('2026-12-23T15:30:00.000Z');
+    const HASTA: Record<Frec, string> = {
+      A: '23/12/2027',
+      S: '23/06/2027',
+      T: '23/03/2027',
+      M: '23/01/2027',
+    };
+    const casos = [...PRODUCTOS.map((p) => ({ ...p, prima: PRIMA }))].flatMap(
+      (p) => FRECUENCIAS.map((x) => ({ ...p, ...x })),
+    );
+
+    it.each(casos)(
+      '$cotizador $nombre: lo que va a nest-api y la vigencia del anexo',
+      ({ cotizador, cramo, f, cuotas }) => {
+        const guardado = emision(cotizador, cramo, f);
+        const datos = datosDe(guardado);
+        expect(emisionesDeOpcion(datos, alt)).toHaveLength(1);
+        const body = bodyDeEmision(guardado);
+        // nest-api: fhasta = fdesde + meses (sin meses, un año). Un solo recibo: siempre A (anual va sin el campo).
+        const vigNest = vigenciaDeEmision(EMITIDA, body.meses as number);
+        expect([vigNest.desde, vigNest.hasta]).toEqual([
+          '23/12/2026',
+          HASTA[f],
+        ]);
+        // Anexo de Emisión: la misma vigencia, con los meses del body guardado.
+        const vigAnexo = vigenciaDeEmision(
+          EMITIDA,
+          mesesDePoliza(datos, 'I', cramo),
+        );
+        expect([vigAnexo.desde, vigAnexo.hasta]).toEqual([
+          '23/12/2026',
+          HASTA[f],
+        ]);
+        if (f === 'A') {
+          expect(body).toBe(guardado);
+          expect(body).not.toHaveProperty('ifrecuencia');
+          expect(body).not.toHaveProperty('meses');
+          return;
+        }
+        expect(body).toMatchObject({
+          ifrecuencia: 'A',
+          meses: 12 / cuotas,
+          prima_total: CUOTA[f],
+          coberturas: [
+            { ccober: '1', suma: 10000, prima: CUOTA_COBERTURAS[f][0] },
+            { ccober: '2', suma: 5000, prima: CUOTA_COBERTURAS[f][1] },
+          ],
+        });
+        // El recibo único (suma de las coberturas) es exactamente lo cobrado.
+        expect(cobroDeOpcion([guardado], alt).total).toBe(body.prima_total);
+        // La frecuencia elegida sigue en la cotización guardada (la imprime el anexo).
+        expect(guardado.ifrecuencia).toBe(f);
+      },
+    );
+
+    it('RCP con contrato de 3 meses: igual que antes (pago único, vigencia del contrato)', () => {
+      const guardado = { ...emision('rcp', 27, 'A'), meses: 3 };
+      expect(emisionesDeOpcion(datosDe(guardado), alt)).toHaveLength(1);
+      expect(bodyDeEmision(guardado)).toBe(guardado);
+      expect(cobroDeOpcion([guardado], alt)).toMatchObject({
+        cuotas: 1,
+        total: PRIMA,
+      });
+      expect(vigenciaDeEmision(EMITIDA, 3)).toMatchObject({
+        desde: '23/12/2026',
+        hasta: '23/03/2027',
+      });
+    });
+
+    it('la vigencia tiene que ser la de la frecuencia: otra, o ninguna, no se cobra ni se emite', () => {
+      const de = (extra: object) =>
+        emisionesDeOpcion(
+          datosDe({ ...emision('rcg', 28, 'S'), ...extra }),
+          alt,
+        );
+      expect(de({})).toHaveLength(1);
+      expect(() => de({ meses: 3 })).toThrow(
+        /no corresponde a su frecuencia de pago \(semestral: 6 meses\)/,
+      );
+      expect(() => de({ meses: 12 })).toThrow(/frecuencia de pago/);
+      // Cotización guardada antes de esta regla (cuotas sin `meses`): hay que cotizar de nuevo.
+      expect(() => de({ meses: undefined })).toThrow(/cotizar de nuevo/);
+    });
+  });
+
+  it('el texto del pago dice la frecuencia, la vigencia que compra y la prima anual', () => {
     expect(textoCuota({ ifrecuencia: 'M', cuotas: 12 }, 400, 'USD')).toBe(
-      '1.ª cuota de 12 · pago mensual · prima anual USD 400,00',
+      'Cuota mensual · vigencia 1 mes · prima anual USD 400,00',
     );
     expect(textoCuota({ ifrecuencia: 'S', cuotas: 2 }, 1234.5, 'BS')).toBe(
-      '1.ª cuota de 2 · pago semestral · prima anual Bs. 1.234,50',
+      'Cuota semestral · vigencia 6 meses · prima anual Bs. 1.234,50',
     );
     expect(textoCuota({ ifrecuencia: 'A', cuotas: 1 }, 400, 'USD')).toBe('');
     expect(montoTexto(33.33, 'USD')).toBe('USD 33,33');
@@ -412,7 +514,7 @@ describe('cotizaciones-rc · frecuencia de pago · dominio', () => {
       ['Póliza', '28-1-1'],
       ['Producto', 'Responsabilidad Civil General'],
       ['Prima anual', 'USD 400,00'],
-      ['Forma de pago', 'Mensual · 12 cuotas · 1.ª cuota: USD 33,33'],
+      ['Forma de pago', 'Mensual · vigencia 1 mes · cuota: USD 33,33'],
       ['Recibo', '28-100'],
     ]);
 
@@ -447,13 +549,13 @@ describe('cotizaciones-rc · frecuencia de pago · dominio', () => {
       data: { extraNote: string };
     };
     expect(correo.fields.find((x) => x.label === 'Forma de pago')?.value).toBe(
-      'Trimestral · 4 cuotas · 1.ª cuota: USD 75,00',
+      'Trimestral · vigencia 3 meses · cuota: USD 75,00',
     );
     expect(correo.fields.find((x) => x.label === 'Prima anual')?.value).toBe(
       'USD 300,00',
     );
     expect(correo.data.extraNote).toContain(
-      'Su pago en línea cubre la 1.ª cuota de todas sus pólizas',
+      'Su pago en línea cubre la cuota de todas sus pólizas',
     );
     expect(correo.data.extraNote).toContain(
       'No tiene que pagar esa cuota de nuevo',
@@ -503,8 +605,9 @@ describe.each(PRODUCTOS)(
       });
 
     it.each(FRECUENCIAS)(
-      '$nombre: manda a pagar la 1.ª cuota (o la prima anual) y lo deja dicho en el pago',
+      '$nombre: manda a pagar la cuota (o la prima anual) y lo deja dicho en el pago',
       async ({ f, cuotas, nombre }) => {
+        const vigencia = f === 'M' ? '1 mes' : `${MESES[f]} meses`;
         vi.mocked(repo.porCodigo).mockResolvedValue(filaDe(f));
         prepararCheckout();
         const res = await checkout(codigo);
@@ -519,7 +622,7 @@ describe.each(PRODUCTOS)(
             label:
               f === 'A'
                 ? 'Prima anual · opción I'
-                : `1.ª cuota de ${cuotas} · pago ${nombre} · prima anual USD 400,00 · opción I`,
+                : `Cuota ${nombre} · vigencia ${vigencia} · prima anual USD 400,00 · opción I`,
             amountVes: totalVes,
             amountUsd: CUOTA[f],
           },
@@ -566,7 +669,7 @@ describe.each(PRODUCTOS)(
     );
 
     it.each(FRECUENCIAS)(
-      '$nombre: con el pago confirmado emite con esa frecuencia y cobra el primer recibo',
+      '$nombre: con el pago confirmado emite el periodo pagado (un recibo por la cuota) y lo cobra',
       async ({ f, cuotas }) => {
         const totalVes = ves(CUOTA[f]);
         vi.mocked(repo.porCodigo).mockResolvedValue(
@@ -583,7 +686,7 @@ describe.each(PRODUCTOS)(
           cnpoliza: `${cramo}-1-0001`,
           cnrecibo: `${cramo}-100`,
           urlpoliza: 'https://pdf',
-          ifrecuencia: f,
+          ifrecuencia: 'A',
           primaRecibo: CUOTA[f],
         });
 
@@ -591,20 +694,31 @@ describe.each(PRODUCTOS)(
         expect(res.status).toBe(202);
         await espera();
 
-        // El body de emisión es el de la cotización: la prima sigue siendo la anual y la frecuencia, la elegida.
+        // Anual: el body de la cotización. Con frecuencia: el periodo pagado, con un solo recibo (A) por la cuota.
         expect(nest.emitir).toHaveBeenCalledTimes(1);
         const body = vi.mocked(nest.emitir).mock.calls[0][0];
         expect(body).toMatchObject({
           modo: 'cotizador',
           cotizador,
           cramo,
-          prima_total: PRIMA,
-          coberturas: COBERTURAS,
+          prima_total: CUOTA[f],
+          coberturas:
+            f === 'A'
+              ? COBERTURAS
+              : COBERTURAS.map((c, i) => ({
+                  ...c,
+                  prima: CUOTA_COBERTURAS[f][i],
+                })),
           ncotizacion: codigo,
         });
-        if (f === 'A') expect(body).not.toHaveProperty('ifrecuencia');
-        else expect(body.ifrecuencia).toBe(f);
-        // Al primer recibo se le aplica lo pagado: la 1.ª cuota (o la prima anual).
+        if (f === 'A') {
+          expect(body).not.toHaveProperty('ifrecuencia');
+          expect(body).not.toHaveProperty('meses');
+        } else {
+          expect(body.ifrecuencia).toBe('A');
+          expect(body.meses).toBe(MESES[f]);
+        }
+        // Al recibo se le aplica lo pagado: la cuota (o la prima anual).
         expect(vi.mocked(nest.cobrarRecibo).mock.calls[0][0]).toMatchObject({
           cnrecibo: `${cramo}-100`,
           mpago: totalVes,
@@ -648,8 +762,9 @@ describe('cotizaciones-rc · frecuencia de pago · RCP + RCE con un solo pago', 
     });
 
   it.each(EN_CUOTAS)(
-    '$nombre: el pago es la suma de las primeras cuotas, con una línea por póliza y su prima anual',
+    '$nombre: el pago es la suma de las cuotas, con una línea por póliza y su prima anual',
     async ({ f, cuotas, nombre }) => {
+      const vigencia = f === 'M' ? '1 mes' : `${MESES[f]} meses`;
       vi.mocked(repo.porCodigo).mockResolvedValue(filaRc(f));
       prepararCheckout();
       const res = await checkout(CODIGO_RC);
@@ -660,12 +775,12 @@ describe('cotizaciones-rc · frecuencia de pago · RCP + RCE con un solo pago', 
       expect(patch.checkout.totalVes).toBe(ves(rcp + rce));
       expect(patch.checkout.lines).toEqual([
         {
-          label: `Responsabilidad Civil Patronal · opción I · 1.ª cuota de ${cuotas} · pago ${nombre} · prima anual USD 200,00`,
+          label: `Responsabilidad Civil Patronal · opción I · Cuota ${nombre} · vigencia ${vigencia} · prima anual USD 200,00`,
           amountVes: ves(rcp),
           amountUsd: rcp,
         },
         {
-          label: `Responsabilidad Civil Empresarial · opción I · 1.ª cuota de ${cuotas} · pago ${nombre} · prima anual USD 100,00`,
+          label: `Responsabilidad Civil Empresarial · opción I · Cuota ${nombre} · vigencia ${vigencia} · prima anual USD 100,00`,
           amountVes: ves(rce),
           amountUsd: rce,
         },
@@ -690,7 +805,7 @@ describe('cotizaciones-rc · frecuencia de pago · RCP + RCE con un solo pago', 
   );
 
   it.each(EN_CUOTAS)(
-    '$nombre: emite las dos pólizas con esa frecuencia y reparte el pago por la cuota de cada una',
+    '$nombre: emite las dos pólizas por el periodo pagado y reparte el pago por la cuota de cada una',
     async ({ f, cuotas }) => {
       const [rcp, rce] = CUOTAS_RC[f];
       const totalVes = ves(rcp + rce);
@@ -722,10 +837,11 @@ describe('cotizaciones-rc · frecuencia de pago · RCP + RCE con un solo pago', 
             c[0].cramo,
             c[0].prima_total,
             c[0].ifrecuencia,
+            c[0].meses,
           ]),
       ).toEqual([
-        [27, 200, f],
-        [37, 100, f],
+        [27, rcp, 'A', MESES[f]],
+        [37, rce, 'A', MESES[f]],
       ]);
       // El primer recibo se cobra por su cuota; el segundo queda para caja con la suya (una referencia no se aplica dos veces).
       expect(
@@ -818,7 +934,7 @@ describe('cotizaciones-rc · frecuencia de pago · blindaje', () => {
     expect(patch.checkout.lines).toEqual([
       {
         label:
-          '1.ª cuota de 12 · pago mensual · prima anual Bs. 400,00 · opción I',
+          'Cuota mensual · vigencia 1 mes · prima anual Bs. 400,00 · opción I',
         amountVes: 33.33,
       },
     ]);
@@ -842,10 +958,10 @@ describe('cotizaciones-rc · frecuencia de pago · blindaje', () => {
 
   it.each([
     ['sin la frecuencia en la respuesta (nest-api anterior)', {}],
-    ['con otra frecuencia', { ifrecuencia: 'A', primaRecibo: PRIMA }],
+    ['fraccionada en cuotas', { ifrecuencia: 'M', primaRecibo: CUOTA.M }],
     [
-      'con el primer recibo por toda la prima',
-      { ifrecuencia: 'M', primaRecibo: PRIMA },
+      'con el recibo por toda la prima anual',
+      { ifrecuencia: 'A', primaRecibo: PRIMA },
     ],
   ])(
     'póliza emitida %s: el pago de la cuota no se aplica solo al recibo, ni en el reintento',
@@ -888,7 +1004,7 @@ describe('cotizaciones-rc · frecuencia de pago · blindaje', () => {
     },
   );
 
-  it('emitir como pendiente (canal, sin pago): la póliza sale con la frecuencia de la cotización y no se cobra nada', async () => {
+  it('emitir como pendiente (canal, sin pago): la póliza sale por el periodo de la frecuencia y no se cobra nada', async () => {
     const ruta = `/api/cotizaciones-rc/${codigo}/emitir-pendiente`;
     const ts = String(Date.now());
     vi.mocked(repo.reclamarEmisionCanal).mockResolvedValue(true);
@@ -904,7 +1020,7 @@ describe('cotizaciones-rc · frecuencia de pago · blindaje', () => {
       cnpoliza: '28-1-0001',
       cnrecibo: '28-100',
       urlpoliza: 'https://pdf',
-      ifrecuencia: 'S',
+      ifrecuencia: 'A',
       primaRecibo: CUOTA.S,
     });
     const res = await request(app)
@@ -922,8 +1038,9 @@ describe('cotizaciones-rc · frecuencia de pago · blindaje', () => {
     expect(res.status).toBe(200);
     expect(vi.mocked(nest.emitir).mock.calls[0][0]).toMatchObject({
       cramo,
-      prima_total: PRIMA,
-      ifrecuencia: 'S',
+      prima_total: CUOTA.S,
+      ifrecuencia: 'A',
+      meses: 6,
     });
     expect(nest.cobrarRecibo).not.toHaveBeenCalled();
     expect(repo.marcarPagada).not.toHaveBeenCalled();

@@ -499,7 +499,7 @@ describe('cotizaciones-rc · rutas', () => {
     ).toHaveLength(1);
   });
 
-  it('con vigencia distinta de 12 meses el pago es en una sola cuota: una frecuencia en cuotas se rechaza, no se corrige', () => {
+  it('la vigencia va con la frecuencia: en cuotas solo vale la del periodo; el contrato corto sigue con pago único', () => {
     const alt = { opcion: 'I' as const, limite: 10000, prima: 100 };
     const con = (extra: Record<string, unknown>) => ({
       ...datos,
@@ -507,16 +507,24 @@ describe('cotizaciones-rc · rutas', () => {
     });
     expect(() =>
       emisionesDeOpcion(con({ meses: 6, ifrecuencia: 'M' }), alt),
-    ).toThrow(/una sola cuota/);
-    // Un solo pago con 6 meses, y cuotas con 12 meses, siguen valiendo.
+    ).toThrow(/no corresponde a su frecuencia de pago/);
+    // Un solo pago con 6 meses (contrato corto) sigue valiendo; en cuotas, solo los meses del periodo.
     expect(
       emisionesDeOpcion(con({ meses: 6, ifrecuencia: 'A' }), alt)[0],
     ).toMatchObject({ meses: 6 });
     expect(emisionesDeOpcion(con({ meses: 6 }), alt)).toHaveLength(1);
     expect(
-      emisionesDeOpcion(con({ meses: 12, ifrecuencia: 'M' }), alt),
+      emisionesDeOpcion(con({ meses: 1, ifrecuencia: 'M' }), alt),
     ).toHaveLength(1);
-    expect(emisionesDeOpcion(con({ ifrecuencia: 'M' }), alt)).toHaveLength(1);
+    expect(
+      emisionesDeOpcion(con({ meses: 6, ifrecuencia: 'S' }), alt),
+    ).toHaveLength(1);
+    expect(() =>
+      emisionesDeOpcion(con({ meses: 12, ifrecuencia: 'M' }), alt),
+    ).toThrow(/frecuencia de pago/);
+    expect(() => emisionesDeOpcion(con({ ifrecuencia: 'M' }), alt)).toThrow(
+      /cotizar de nuevo/,
+    );
   });
 
   it('no manda a pagar una cotización emitida ni una sin datos de emisión', async () => {
@@ -1996,15 +2004,32 @@ describe('cotizaciones-rc · SSO de Sys2000 (intermediario que cotiza)', () => {
   it('intermediario elegido (SSO sin productor o Técnica): la póliza se emite con él y no con el productor del body (80080) ni el del token', () => {
     const elegido = { cproductor: 2020, nombre: 'CORREDORES XYZ' };
     // Usuario del SSO sin productor en el token: el body trae el 80080 por defecto y no debe prevalecer.
-    const sinProductor = { ...CREADOR, cproductor: null, intermediario: elegido };
+    const sinProductor = {
+      ...CREADOR,
+      cproductor: null,
+      intermediario: elegido,
+    };
     expect(creadorDe(sinProductor)).toEqual(sinProductor);
-    expect({ productor: 80080, ...actorDeEmision(sinProductor) }).toMatchObject({ productor: 2020, cusuario: 20364172 });
-    expect(emitidaPorDe(sinProductor)).toEqual({ modo: 'intermediario', nombre: 'ANA PÉREZ', cproductor: 2020 });
+    expect({ productor: 80080, ...actorDeEmision(sinProductor) }).toMatchObject(
+      { productor: 2020, cusuario: 20364172 },
+    );
+    expect(emitidaPorDe(sinProductor)).toEqual({
+      modo: 'intermediario',
+      nombre: 'ANA PÉREZ',
+      cproductor: 2020,
+    });
     // Técnica con productor propio que eligió otro: manda el elegido.
-    expect(actorDeEmision({ ...CREADOR, intermediario: elegido }).productor).toBe(2020);
+    expect(
+      actorDeEmision({ ...CREADOR, intermediario: elegido }).productor,
+    ).toBe(2020);
     // Un intermediario mal formado se descarta y queda el productor del token; sin elección, como siempre.
-    expect(actorDeEmision({ ...CREADOR, intermediario: { cproductor: 'x' } }).productor).toBe(1051);
-    expect(creadorDe({ ...CREADOR, intermediario: { cproductor: 0 } })).toEqual(CREADOR);
+    expect(
+      actorDeEmision({ ...CREADOR, intermediario: { cproductor: 'x' } })
+        .productor,
+    ).toBe(1051);
+    expect(creadorDe({ ...CREADOR, intermediario: { cproductor: 0 } })).toEqual(
+      CREADOR,
+    );
     // Cotización pública (sin creador): el body del cotizador con 80080 queda tal cual.
     expect(actorDeEmision(null)).toEqual({});
   });
