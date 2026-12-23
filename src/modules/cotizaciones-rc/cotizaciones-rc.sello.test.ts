@@ -91,6 +91,21 @@ describe('sello de anexos de póliza', () => {
       });
     });
 
+    it('con la vigencia de la cotización (meses) el «hasta» es desde + meses, con el fin de mes de nest-api', () => {
+      expect(vigenciaDeEmision(new Date('2026-12-11T15:00:00Z'), 3)).toEqual({
+        desde: '11/12/2026',
+        hasta: '11/03/2027',
+        fecha: '11 de diciembre de 2026.',
+      });
+      expect(vigenciaDeEmision(new Date('2026-12-11T15:00:00Z'), 1).hasta).toBe(
+        '11/01/2027',
+      );
+      // 31-ago + 6 meses = 28-feb (no 3-mar), igual que sumarMeses de nest-api.
+      expect(vigenciaDeEmision(new Date('2026-08-31T15:00:00Z'), 6).hasta).toBe(
+        '28/02/2027',
+      );
+    });
+
     it('llena cada póliza por ramo y borra la marca', async () => {
       const origen = await conCampos();
       expect(camposAnexo(await PDFDocument.load(origen))).toHaveLength(8);

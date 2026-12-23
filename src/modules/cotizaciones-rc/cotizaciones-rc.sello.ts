@@ -84,6 +84,8 @@ export interface PolizaAnexo {
   cnpoliza: string;
   /** ISO de la emisión: la vigencia sale de ahí (igual que nest-api). */
   emitidaEn?: string;
+  /** Meses de vigencia que fijó la cotización (menos de un año): hasta = desde + meses. Sin ellos, un año. */
+  meses?: number;
 }
 
 const MESES = [
@@ -104,9 +106,13 @@ const dos = (n: number) => String(n).padStart(2, '0');
 
 /**
  * Vigencia como la arma nest-api al emitir (riesgos-generales): desde = fecha UTC de la emisión, hasta = un año
- * después. `fecha` es la del «Caracas, …» del anexo.
+ * después. Con `meses` (la vigencia que fijó la cotización), hasta = desde + meses, respetando el fin de mes igual que
+ * nest-api (sumarMeses). `fecha` es la del «Caracas, …» del anexo.
  */
-export function vigenciaDeEmision(emitidaEn: Date): {
+export function vigenciaDeEmision(
+  emitidaEn: Date,
+  meses?: number,
+): {
   desde: string;
   hasta: string;
   fecha: string;
@@ -114,9 +120,15 @@ export function vigenciaDeEmision(emitidaEn: Date): {
   const y = emitidaEn.getUTCFullYear();
   const m = emitidaEn.getUTCMonth();
   const d = emitidaEn.getUTCDate();
+  let hasta = `${dos(d)}/${dos(m + 1)}/${y + 1}`;
+  if (meses && meses > 0) {
+    const ultimoDia = new Date(Date.UTC(y, m + meses + 1, 0)).getUTCDate();
+    const f = new Date(Date.UTC(y, m + meses, Math.min(d, ultimoDia)));
+    hasta = `${dos(f.getUTCDate())}/${dos(f.getUTCMonth() + 1)}/${f.getUTCFullYear()}`;
+  }
   return {
     desde: `${dos(d)}/${dos(m + 1)}/${y}`,
-    hasta: `${dos(d)}/${dos(m + 1)}/${y + 1}`,
+    hasta,
     fecha: `${d} de ${MESES[m]} de ${y}.`,
   };
 }
@@ -175,7 +187,10 @@ async function llenarCamposAnexo(
       continue;
     }
     const f = p.emitidaEn ? new Date(p.emitidaEn) : new Date();
-    const vig = vigenciaDeEmision(Number.isNaN(f.getTime()) ? new Date() : f);
+    const vig = vigenciaDeEmision(
+      Number.isNaN(f.getTime()) ? new Date() : f,
+      p.meses,
+    );
     const valor = latin1(
       c.campo === 'poliza' ? String(p.cnpoliza).trim() : vig[c.campo],
     );
