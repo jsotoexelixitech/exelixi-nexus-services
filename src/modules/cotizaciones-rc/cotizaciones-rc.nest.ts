@@ -72,6 +72,10 @@ export interface PolizaEmitida {
   cnpoliza: string;
   cnrecibo: string;
   urlpoliza: string;
+  /** Frecuencia con la que nest-api dice que quedó la póliza; una versión anterior no la devuelve (emite anual). */
+  ifrecuencia?: string;
+  /** Monto del primer recibo en Sis2000, en la moneda del plan (con cuotas, la 1.ª cuota). */
+  primaRecibo?: number;
 }
 
 export async function emitir(body: Obj): Promise<PolizaEmitida> {
@@ -87,7 +91,29 @@ export async function emitir(body: Obj): Promise<PolizaEmitida> {
     cnpoliza,
     cnrecibo: String(d.cnrecibo ?? '').trim(),
     urlpoliza: String(d.urlpoliza ?? '').trim(),
+    ...(d.ifrecuencia != null
+      ? { ifrecuencia: String(d.ifrecuencia).trim() }
+      : {}),
+    ...(Number(d.prima_recibo) > 0
+      ? { primaRecibo: Number(d.prima_recibo) }
+      : {}),
   };
+}
+
+/**
+ * Frecuencias de pago con las que este nest-api emite en modo cotizador (GET riesgos-generales/frecuencias). Una
+ * versión anterior no tiene la ruta y descarta `ifrecuencia`: emitiría anual con un solo recibo. Por eso se consulta
+ * antes de cobrar una cuota.
+ */
+export async function frecuenciasEmision(): Promise<string[]> {
+  const d = await pedir('/api/v1/riesgos-generales/frecuencias', {
+    method: 'GET',
+    timeoutMs: 20_000,
+  });
+  const lista: unknown[] = Array.isArray(d.frecuencias) ? d.frecuencias : [];
+  return lista
+    .map((f) => (esObj(f) ? String(f.ifrecuencia ?? '').trim() : ''))
+    .filter(Boolean);
 }
 
 /** Cobro del recibo con el pago verificado (spCobroSis_Ad + soporte): deja el recibo pagado y genera el ingreso de caja. */
