@@ -210,13 +210,13 @@ describe('disparadores en FuneralSubmissionService', () => {
     expect(avisos()).toHaveLength(0);
   });
 
-  it('rechazo avisa "no_aprobada"', async () => {
+  it('rechazo NO avisa al intermediario', async () => {
     fetchMock.mockResolvedValue(nestOk());
     (prisma.funeralSubmission.findFirst as unknown as Mock).mockResolvedValue(fila() as never);
     await new FuneralSubmissionService().reject('1234abcd-0000-0000-0000-000000000000', {
       reviewedBy: 'tecnico',
       reason: 'x',
     });
-    expect(avisos().map((x) => x.estado)).toEqual(['no_aprobada']);
+    expect(avisos()).toHaveLength(0);
   });
 });
